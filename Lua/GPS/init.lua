@@ -1017,8 +1017,14 @@ end
 mq.bind('/gps', function(args)
     args = tostring(args or ''):lower():match('^%s*(.-)%s*$')
     if args == 'stop' then request = false
+    elseif args == 'update' and updater and updater.trigger then
+        updater.trigger(false)
+        status = 'Updating GPS from GitHub...'
+    elseif (args == 'check' or args == 'update check') and updater and updater.trigger then
+        updater.trigger(true)
+        status = 'Checking GitHub for GPS updates...'
     elseif names[args] then selected, request = args, args
-    else status = 'Choose a destination or use /gps <zone short name>.' end
+    else status = 'Choose a destination or use /gps <zone short name|update|stop>.' end
 end)
 mq.imgui.init('RatQuestGPS', draw)
 while running do

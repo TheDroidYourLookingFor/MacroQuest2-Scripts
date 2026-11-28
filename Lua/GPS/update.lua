@@ -1,67 +1,486 @@
+-- Pure-Lua Windows HTTPS & Git blob updater via LuaJIT FFI (WinHTTP + Win32).
+-- No PowerShell, cmd.exe, curl, or external processes.
 local updater = {}
+local okFfi, ffi = pcall(require, 'ffi')
+local native
+
+if okFfi and ffi.os == 'Windows' then
+    pcall(ffi.cdef, [[
+        int __stdcall MultiByteToWideChar(uint32_t, uint32_t, const char*, int, uint16_t*, int);
+        void* __stdcall WinHttpOpen(const uint16_t*, uint32_t, const uint16_t*, const uint16_t*, uint32_t);
+        void* __stdcall WinHttpConnect(void*, const uint16_t*, uint16_t, uint32_t);
+        void* __stdcall WinHttpOpenRequest(void*, const uint16_t*, const uint16_t*, const uint16_t*, const uint16_t*, const void*, uint32_t);
+        int __stdcall WinHttpSetTimeouts(void*, int, int, int, int);
+        int __stdcall WinHttpSendRequest(void*, const uint16_t*, uint32_t, void*, uint32_t, uint32_t, uintptr_t);
+        int __stdcall WinHttpReceiveResponse(void*, void*);
+        int __stdcall WinHttpQueryHeaders(void*, uint32_t, const uint16_t*, void*, uint32_t*, uint32_t*);
+        int __stdcall WinHttpReadData(void*, void*, uint32_t, uint32_t*);
+        int __stdcall WinHttpCloseHandle(void*);
+        void* __stdcall CreateFileW(const uint16_t*, uint32_t, uint32_t, void*, uint32_t, uint32_t, void*);
+        int __stdcall CloseHandle(void*);
+        int __stdcall MoveFileExW(const uint16_t*, const uint16_t*, uint32_t);
+        int __stdcall DeleteFileW(const uint16_t*);
+    ]])
+    local loaded, winhttp = pcall(ffi.load, 'winhttp')
+    if loaded then native = {http = winhttp, files = ffi.C} end
+end
+
+local band, bor, bxor, bnot, rol32
+do
+    local okBit, bit = pcall(require, 'bit')
+    if okBit and bit then
+        band, bor, bxor, bnot, rol32 = bit.band, bit.bor, bit.bxor, bit.bnot, bit.rol
+    else
+        local loader = loadstring or load
+        local ops = assert(loader([[
+            return
+                function(a, b) return (a & b) & 0xffffffff end,
+                function(a, b) return (a | b) & 0xffffffff end,
+                function(a, b) return (a ~ b) & 0xffffffff end,
+                function(a) return (~a) & 0xffffffff end,
+                function(x, n) x = x & 0xffffffff; return ((x << n) | (x >> (32 - n))) & 0xffffffff end
+        ]]))
+        band, bor, bxor, bnot, rol32 = ops()
+    end
+end
+
+local function sha1Hex(msg)
+    local len = #msg
+    local bitLen = len * 8
+    local hi = math.floor(bitLen / 4294967296)
+    local lo = bitLen % 4294967296
+    local padLen = (56 - ((len + 1) % 64)) % 64
+    local tail = string.char(
+        0x80,
+        math.floor(hi / 16777216) % 256, math.floor(hi / 65536) % 256, math.floor(hi / 256) % 256, hi % 256,
+        math.floor(lo / 16777216) % 256, math.floor(lo / 65536) % 256, math.floor(lo / 256) % 256, lo % 256
+    )
+    local data = msg .. '\128' .. string.rep('\0', padLen) .. tail:sub(2)
+
+    local h0, h1, h2, h3, h4 = 0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0
+    local w = {}
+    for offset = 1, #data, 64 do
+        for i = 0, 15 do
+            local p = offset + i * 4
+            local b1, b2, b3, b4 = data:byte(p, p + 3)
+            w[i] = ((b1 * 256 + b2) * 256 + b3) * 256 + b4
+        end
+        for i = 16, 79 do
+            w[i] = rol32(bxor(bxor(w[i - 3], w[i - 8]), bxor(w[i - 14], w[i - 16])), 1)
+        end
+        local a, b, c, d, e = h0, h1, h2, h3, h4
+        for i = 0, 79 do
+            local f, k
+            if i < 20 then
+                f = bor(band(b, c), band(bnot(b), d))
+                k = 0x5A827999
+            elseif i < 40 then
+                f = bxor(b, bxor(c, d))
+                k = 0x6ED9EBA1
+            elseif i < 60 then
+                f = bor(bor(band(b, c), band(b, d)), band(c, d))
+                k = 0x8F1BBCDC
+            else
+                f = bxor(b, bxor(c, d))
+                k = 0xCA62C1D6
+            end
+            local temp = (rol32(a, 5) % 4294967296 + f % 4294967296 + e + k + (w[i] % 4294967296)) % 4294967296
+            e, d, c, b, a = d, c, rol32(b, 30) % 4294967296, a, temp
+        end
+        h0 = (h0 + a) % 4294967296
+        h1 = (h1 + b) % 4294967296
+        h2 = (h2 + c) % 4294967296
+        h3 = (h3 + d) % 4294967296
+        h4 = (h4 + e) % 4294967296
+    end
+    local function hex32(v)
+        return string.format('%04x%04x', math.floor(v / 65536), v % 65536)
+    end
+    return hex32(h0) .. hex32(h1) .. hex32(h2) .. hex32(h3) .. hex32(h4)
+end
+
+function updater.blobHash(bytes)
+    bytes = tostring(bytes or '')
+    return sha1Hex('blob ' .. #bytes .. '\0' .. bytes)
+end
+
+local REPO = 'TheDroidYourLookingFor/MacroQuest2-Scripts'
+local API_HEADERS = 'Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n'
+
+local function safeReadTlo(fn, fallback)
+    local callOk, value = pcall(fn)
+    if callOk then return value end
+    return fallback
+end
+
+local function wide(value)
+    value = tostring(value or '')
+    if native and native.files then
+        local needed = native.files.MultiByteToWideChar(65001, 0, value, -1, nil, 0)
+        if needed > 0 then
+            local buf = ffi.new('uint16_t[?]', needed)
+            native.files.MultiByteToWideChar(65001, 0, value, -1, buf, needed)
+            return buf
+        end
+    end
+    local fallback = ffi.new('uint16_t[?]', #value + 1)
+    for i = 1, #value do fallback[i - 1] = value:byte(i) end
+    return fallback
+end
+
+local function openHttpClient()
+    if updater._transport then return updater._transport() end
+    local http = native.http
+    -- Prefer WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY (4) on Win8.1+, fallback to DEFAULT_PROXY (0).
+    local session = http.WinHttpOpen(wide('MacroQuest-Lua-Updater/1.0'), 4, nil, nil, 0)
+    if session == nil then
+        session = http.WinHttpOpen(wide('MacroQuest-Lua-Updater/1.0'), 0, nil, nil, 0)
+    end
+    assert(session ~= nil, 'Could not open Windows HTTPS session.')
+    http.WinHttpSetTimeouts(session, 4000, 4000, 4000, 6000)
+    local connections = {}
+
+    local function closeAll()
+        for host, conn in pairs(connections) do
+            if conn ~= nil then http.WinHttpCloseHandle(conn) end
+            connections[host] = nil
+        end
+        if session ~= nil then
+            http.WinHttpCloseHandle(session)
+            session = nil
+        end
+    end
+
+    local function get(host, path, extraHeaders)
+        local conn = connections[host]
+        if conn == nil then
+            conn = http.WinHttpConnect(session, wide(host), 443, 0)
+            assert(conn ~= nil, 'Could not connect to ' .. host .. '.')
+            connections[host] = conn
+        end
+        local request = http.WinHttpOpenRequest(conn, wide('GET'), wide(path), nil, nil, nil, 0x00800000)
+        assert(request ~= nil, 'Could not create HTTPS request.')
+        local hdrWide = extraHeaders and wide(extraHeaders) or nil
+        local hdrLen = extraHeaders and #extraHeaders or 0
+        local okReq, body = pcall(function()
+            assert(http.WinHttpSendRequest(request, hdrWide, hdrLen, nil, 0, 0, 0) ~= 0
+                and http.WinHttpReceiveResponse(request, nil) ~= 0, 'GitHub HTTPS request failed or timed out.')
+            local status, length = ffi.new('uint32_t[1]'), ffi.new('uint32_t[1]', 4)
+            assert(http.WinHttpQueryHeaders(request, 0x20000013, nil, status, length, nil) ~= 0,
+                'Could not read GitHub HTTP status.')
+            local code = tonumber(status[0]) or 0
+            assert(code == 200, (code == 403 or code == 429)
+                and ('GitHub rate limit reached (HTTP ' .. code .. '). Try again in a few minutes.')
+                or ('GitHub returned HTTP ' .. code .. '.'))
+            local chunks, total = {}, 0
+            local buffer, count = ffi.new('char[32768]'), ffi.new('uint32_t[1]')
+            repeat
+                assert(http.WinHttpReadData(request, buffer, 32768, count) ~= 0, 'GitHub download was interrupted.')
+                total = total + count[0]
+                assert(total <= 12 * 1024 * 1024, 'GitHub response exceeded 12 MB.')
+                if count[0] > 0 then chunks[#chunks + 1] = ffi.string(buffer, count[0]) end
+            until count[0] == 0
+            return table.concat(chunks)
+        end)
+        http.WinHttpCloseHandle(request)
+        if not okReq then error(body, 0) end
+        return body
+    end
+
+    return {get = get, close = closeAll}
+end
+
+local function matchesGitSha(bytes, expectedSha)
+    if not bytes then return false end
+    if updater.blobHash(bytes) == expectedSha then return true end
+    local lf = bytes:gsub('\r\n', '\n')
+    return lf ~= bytes and updater.blobHash(lf) == expectedSha
+end
+
+local function readFile(path)
+    local file = io.open(path, 'rb')
+    if not file then return nil end
+    local content = file:read('*a')
+    file:close()
+    return content
+end
+
+local function writeFile(path, content)
+    local file, reason = io.open(path, 'wb')
+    if not file then return nil, reason end
+    local written, writeError = file:write(content)
+    local closed, closeError = file:close()
+    return written and closed, writeError or closeError
+end
+
+local function removeFile(path)
+    if native and native.files and native.files.DeleteFileW(wide(path)) ~= 0 then return true end
+    return os.remove(path) ~= nil
+end
+
+local function cleanupLegacyPowerShellFiles(folder)
+    if not folder then return end
+    removeFile(folder .. '/update.ps1')
+    removeFile(folder .. '/.update-status')
+end
+
+local function replaceFile(path, content)
+    local staged = path .. '.update-new'
+    local written, reason = writeFile(staged, content)
+    if not written then
+        removeFile(staged)
+        return nil, reason or ('Could not stage ' .. path)
+    end
+    if native and native.files then
+        if native.files.MoveFileExW(wide(staged), wide(path), 0x9) ~= 0 then return true end
+        removeFile(staged)
+        return nil, 'Could not replace ' .. path
+    end
+    local backup = path .. '.update-bak'
+    removeFile(backup)
+    local hadExisting = io.open(path, 'rb')
+    if hadExisting then
+        hadExisting:close()
+        if not os.rename(path, backup) then
+            removeFile(staged)
+            return nil, 'Could not back up ' .. path
+        end
+    end
+    if os.rename(staged, path) then
+        removeFile(backup)
+        return true
+    end
+    if hadExisting then os.rename(backup, path) end
+    removeFile(staged)
+    return nil, 'Could not replace ' .. path
+end
+
+function updater.parseDirectoryListing(listing)
+    local files, found = {}, {}
+    local flattened = tostring(listing or ''):gsub('"_links"%s*:%s*%b{}', '')
+    for entry in flattened:gmatch('%b{}') do
+        local name = entry:match('"name"%s*:%s*"([%w_.-]+)"')
+        local sha = entry:match('"sha"%s*:%s*"([0-9a-f]+)"')
+        local kind = entry:match('"type"%s*:%s*"([^"]+)"')
+        if kind == 'file' and name and name:match('^[%w_][%w_.-]*%.lua$') and sha and #sha == 40 then
+            files[#files + 1] = {name = name, sha = sha:lower()}
+            found[name] = true
+        end
+    end
+    return files, found
+end
+
+local function fetchFiles(app, checkOnly)
+    assert(app == 'DroidBot' or app == 'GPS', 'Unsupported script target: ' .. tostring(app))
+    local client = openHttpClient()
+    local okRun, outcome = pcall(function()
+        local prefix = '/repos/' .. REPO
+        local refJson = client.get('api.github.com', prefix .. '/git/ref/heads/main', API_HEADERS)
+        local revision = refJson:match('"sha"%s*:%s*"([0-9a-f]+)"')
+        assert(revision and #revision == 40, 'GitHub did not return a valid main branch commit.')
+        revision = revision:lower()
+        local short = revision:sub(1, 7)
+
+        if checkOnly and updater.cleanRevision == revision then
+            updater.updateAvailable = nil
+            return app .. ' is up to date (' .. short .. ').'
+        end
+        if coroutine.running() then coroutine.yield() end
+
+        local base = 'Lua/' .. app
+        local listing = client.get('api.github.com', prefix .. '/contents/' .. base .. '?ref=' .. revision, API_HEADERS)
+        local files, found = updater.parseDirectoryListing(listing)
+        assert(found['init.lua'] and found['update.lua'],
+            'GitHub main is missing init.lua or update.lua in ' .. base .. '.')
+
+        local changes = {}
+        for _, file in ipairs(files) do
+            file.path = updater.folder .. '/' .. file.name
+            file.old = readFile(file.path)
+            if not matchesGitSha(file.old, file.sha) then
+                changes[#changes + 1] = file
+            end
+        end
+
+        if #changes == 0 then
+            updater.cleanRevision = revision
+            updater.updateAvailable = nil
+            cleanupLegacyPowerShellFiles(updater.folder)
+            return app .. ' is up to date (' .. short .. ').'
+        end
+
+        if checkOnly then
+            updater.updateAvailable = short
+            return string.format('Update available (%s, %d %s). Use Update %s from GitHub in Settings.',
+                short, #changes, #changes == 1 and 'file' or 'files', app)
+        end
+
+        for index, file in ipairs(changes) do
+            updater.message = string.format('Downloading %s (%d/%d)...', file.name, index, #changes)
+            if coroutine.running() then coroutine.yield() end
+            local content = client.get('raw.githubusercontent.com',
+                '/' .. REPO .. '/' .. revision .. '/' .. base .. '/' .. file.name)
+            assert(matchesGitSha(content, file.sha), 'Checksum verification failed for ' .. file.name .. '.')
+            if file.name == 'update.lua' then
+                assert(content:find('WinHttpOpen', 1, true),
+                    'GitHub main still has the old PowerShell updater. Commit and push update.lua to main first.')
+            end
+            local loader = loadstring or load
+            local chunk, syntaxError = loader(content, '@' .. file.name)
+            assert(chunk, 'Syntax check failed for ' .. file.name .. ': ' .. tostring(syntaxError))
+            file.content = content:gsub('\r\n', '\n'):gsub('\n', '\r\n')
+        end
+
+        local installed = {}
+        for _, file in ipairs(changes) do
+            local replaced, reason = replaceFile(file.path, file.content)
+            if not replaced then
+                for idx = #installed, 1, -1 do
+                    local prev = installed[idx]
+                    local restored = prev.old and replaceFile(prev.path, prev.old)
+                        or (prev.old == nil and removeFile(prev.path))
+                    if not restored then reason = reason .. ' Rollback failed for ' .. prev.name .. '.' end
+                end
+                error(reason, 0)
+            end
+            installed[#installed + 1] = file
+        end
+
+        cleanupLegacyPowerShellFiles(updater.folder)
+        updater.cleanRevision = revision
+        updater.updateAvailable = nil
+        updater.needsRestart = true
+        return string.format('Updated %s to %s (%d %s). Restart %s to load the update.',
+            app, short, #installed, #installed == 1 and 'file' or 'files', app)
+    end)
+    client.close()
+    if not okRun then error(outcome, 0) end
+    return outcome
+end
 
 local function initialize(mq, app)
     if updater.folder then return end
     updater.folder = mq.luaDir .. '/' .. app
     updater.settingsPath = (mq.configDir or updater.folder) .. '/' .. app .. '-check-updates.txt'
-    local file = io.open(updater.settingsPath, 'r')
-    updater.enabled = file ~= nil and file:read('*l') == '1'
-    if file then file:close() end
+    updater.enabled = (readFile(updater.settingsPath) or ''):match('^1') ~= nil
+    cleanupLegacyPowerShellFiles(updater.folder)
 end
 
-local function launch(mq, checkOnly)
-    -- cmd.exe expands percent variables inside quotes, so reject them in the path.
-    if updater.folder:find('[%%"!\r\n]') then
-        updater.message = 'The install path contains characters the updater cannot pass to PowerShell.'
-        return
+local function clientSafeForAutoCheck(mq)
+    if not mq or not mq.TLO or not mq.TLO.Me then return true end
+    local me = mq.TLO.Me
+    if safeReadTlo(function() return me.Zoning() end, false) == true then return false end
+    if safeReadTlo(function() return me.Combat() end, false) == true then return false end
+    if (tonumber(safeReadTlo(function() return me.Casting.ID() end, 0)) or 0) > 0 then return false end
+    local combatState = tostring(safeReadTlo(function() return me.CombatState() end, '') or ''):upper()
+    return combatState ~= 'COMBAT'
+end
+
+local function acquireLock()
+    if updater._transport or not native then return true end
+    local lockPath = updater.folder .. '/.update-lock'
+    local handle = native.files.CreateFileW(wide(lockPath), 0x40000000, 0, nil, 4, 0x04000100, nil)
+    if handle == ffi.cast('void*', -1) then return false end
+    updater.lock = ffi.gc(handle, native.files.CloseHandle)
+    return true
+end
+
+local function releaseLock()
+    if updater.lock and native then
+        native.files.CloseHandle(ffi.gc(updater.lock, nil))
+        updater.lock = nil
     end
-    local launched = os.execute('start "" /b powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "'
-        .. updater.folder:gsub('/', '\\') .. '\\update.ps1"' .. (checkOnly and ' -CheckOnly' or ''))
-    updater.message = (launched == 0 or launched == true) and (checkOnly and 'Checking GitHub...' or 'Updating from GitHub...')
-        or 'Could not start the updater.'
-    updater.nextRead = mq.gettime() + 1500
+end
+
+function updater.trigger(checkOnly)
+    if updater.worker then return false end
+    if checkOnly then
+        updater.checkRequested = true
+        updater.message = 'Checking GitHub...'
+    else
+        updater.request = true
+        updater.message = 'Updating from GitHub...'
+    end
+    return true
 end
 
 function updater.pulse(mq, app)
     initialize(mq, app)
     local now = mq.gettime()
-    if updater.enabled and now >= (updater.nextCheck or 0) then
-        updater.nextCheck = now + 3600000
-        launch(mq, true)
-    end
-    if updater.nextRead and now >= updater.nextRead then
-        updater.nextRead = now + 1000
-        local file = io.open(updater.folder .. '/.update-status', 'r')
-        if file then
-            local status = file:read('*a')
-            file:close()
-            if status ~= '' then
-                updater.message = status
-                if status ~= 'Checking GitHub...' and status ~= 'Updating from GitHub...' then updater.nextRead = nil end
-                local revision = status:match('^Update available %(([0-9a-f]+)%)%.')
-                if updater.enabled and revision and updater.notified ~= revision then
-                    updater.notified = revision
-                    mq.cmd('/echo [' .. app .. '] ' .. status)
+    if not updater.startupDelayUntil then updater.startupDelayUntil = now + 3000 end
+    if not updater.worker then
+        if updater.request then
+            updater.request = nil
+            if native or updater._transport then
+                if not acquireLock() then
+                    updater.message = 'Another update is already running in this folder.'
+                    return
                 end
+                updater.message = 'Updating from GitHub...'
+                updater.worker = coroutine.create(function() return fetchFiles(app, false) end)
+            else
+                updater.message = 'The updater requires Windows LuaJIT with FFI.'
+            end
+        elseif updater.checkRequested then
+            updater.checkRequested = nil
+            updater.nextCheck = now + 3600000
+            if native or updater._transport then
+                updater.message = 'Checking GitHub...'
+                updater.worker = coroutine.create(function() return fetchFiles(app, true) end)
+            else
+                updater.message = 'The updater requires Windows LuaJIT with FFI.'
+            end
+        elseif updater.enabled and now >= updater.startupDelayUntil and now >= (updater.nextCheck or 0)
+            and clientSafeForAutoCheck(mq) then
+            updater.nextCheck = now + 3600000
+            if native or updater._transport then
+                updater.message = 'Checking GitHub...'
+                updater.worker = coroutine.create(function() return fetchFiles(app, true) end)
+            else
+                updater.message = 'The updater requires Windows LuaJIT with FFI.'
             end
         end
+    end
+    if not updater.worker then return end
+    local success, result = coroutine.resume(updater.worker)
+    if coroutine.status(updater.worker) ~= 'dead' then return end
+    updater.worker = nil
+    releaseLock()
+    updater.message = success and result or ('Update failed. ' .. tostring(result))
+    local revision = success and result:match('^Update available %(([0-9a-f]+)')
+    if revision and updater.notified ~= revision then
+        updater.notified = revision
+        mq.cmd('/echo [' .. app .. '] ' .. result)
     end
 end
 
 function updater.draw(mq, ImGui, app)
     initialize(mq, app)
-    local enabled = ImGui.Checkbox('Check for updates', updater.enabled)
+    local enabled = ImGui.Checkbox('Automatically check GitHub for updates', updater.enabled)
     if enabled ~= updater.enabled then
-        local file = io.open(updater.settingsPath, 'w')
-        if file then
-            file:write(enabled and '1\n' or '0\n')
-            file:close()
+        if writeFile(updater.settingsPath, enabled and '1\r\n' or '0\r\n') then
             updater.enabled, updater.nextCheck = enabled, nil
         else
             updater.message = 'Could not save the update-check setting.'
         end
     end
-    if ImGui.Button('Update ' .. app .. ' from GitHub') then launch(mq, false) end
+    local busy = updater.worker ~= nil
+    if busy and ImGui.BeginDisabled then ImGui.BeginDisabled() end
+    if ImGui.Button('Update ' .. app .. ' from GitHub') and not busy then
+        updater.trigger(false)
+    end
+    if ImGui.SameLine then ImGui.SameLine() end
+    if ImGui.Button('Check Now##' .. app .. '_upd_check') and not busy then
+        updater.trigger(true)
+    end
+    if busy and ImGui.EndDisabled then ImGui.EndDisabled() end
+    if updater.needsRestart then
+        if ImGui.SameLine then ImGui.SameLine() end
+        if ImGui.Button('Restart ' .. app .. ' Now') then
+            mq.cmd('/timed 10 /lua run ' .. app)
+            mq.cmd('/lua stop ' .. app)
+        end
+    end
     if updater.message then ImGui.TextWrapped(updater.message) end
 end
 

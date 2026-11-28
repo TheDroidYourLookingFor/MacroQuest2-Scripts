@@ -42,3 +42,7 @@ luac.out
 /Lua/eqprogression-epics
 Lua/DroidBot/EPIC_ROUTES.md
 /Lua/DroidBot/tests
+.update-lock
+.update-status
+*.update-new
+*.update-bak

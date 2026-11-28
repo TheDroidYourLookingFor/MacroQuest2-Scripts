@@ -17114,12 +17114,23 @@ function healthwatchCommand(...)
         end
     elseif cmd == 'status' or cmd == 'report' then
         printStatusReport()
+    elseif cmd == 'update' then
+        local sub = trim(args[2] or ''):lower()
+        if not state.scriptUpdater or not state.scriptUpdater.trigger then
+            echoStatus('warn', 'Updater module is not loaded.')
+        elseif sub == 'check' then
+            if state.scriptUpdater.trigger(true) then echoStatus('info', 'Checking GitHub for DroidBot updates...')
+            else echoStatus('warn', 'An update check is already running.') end
+        else
+            if state.scriptUpdater.trigger(false) then echoStatus('info', 'Updating DroidBot from GitHub...')
+            else echoStatus('warn', 'An update is already running.') end
+        end
     elseif cmd == 'logclear' or cmd == 'clearlog' or cmd == 'consoleclear' or cmd == 'clearconsole' then
         state.eventLog = {}
         state.eventLogLastDrawEntry = nil
         echoStatus('success', 'Console cleared.')
     elseif cmd == 'help' then
-        echoStatus('info', 'Commands: /droidbot [gui|mini|full|mode|movement|hunt|mythic|bags|assist|bots|form|camp|clearcamp|combat|preset|status|consoleclear] (/healthwatch also works).')
+        echoStatus('info', 'Commands: /droidbot [gui|mini|full|mode|movement|hunt|mythic|bags|assist|bots|form|camp|clearcamp|combat|preset|status|update|consoleclear] (/healthwatch also works).')
     else
         echoStatus('warn', 'Unknown /droidbot option: %s. Use /droidbot help.', cmd)
     end
