@@ -1,0 +1,811 @@
+local Return = {}
+
+local function read(fn)
+    local ok, value = pcall(fn)
+    if ok then return value end
+    return nil
+end
+
+local function rowText(list, row)
+    if not row or row < 1 then return nil end
+    return read(function() return list.List(string.format('%d,1', row))() end)
+end
+
+local function selected(list)
+    return rowText(list, tonumber(read(function() return list.SelectedIndex() end)))
+end
+
+local function exactRow(list, name)
+    local match
+    local count = tonumber(read(function() return list.Items() end)) or 0
+    for row = 1, count do
+        if rowText(list, row) == name then
+            if match then return nil end
+            match = row
+        end
+    end
+    return match
+end
+
+function Return.new(mq, options)
+    local self = {status = 'Ready.'}
+    local function window(name)
+        return mq.TLO.Window(name)
+    end
+    local function open(wnd)
+        return read(function() return wnd.Open() end) == true
+    end
+    local function notify(wnd, child, action)
+        mq.cmd(string.format('/notify %s %s %s', wnd, child, action))
+    end
+    local function stage(trip, name, timeout)
+        trip.phase, trip.deadline = name, mq.gettime() + timeout
+        trip.nextPoll = mq.gettime() + 250
+    end
+
+    function self:cancel(reason)
+        if not self.trip then return end
+        if self.trip.ownsNav and (options.navActive() or (options.navPaused and options.navPaused())) then
+            mq.cmd('/nav stop')
+        end
+        local travel = self.trip.travel
+        if self.trip.forward then mq.cmd('/keypress forward') end
+        self.trip = nil
+        self.status = reason or 'Return cancelled.'
+        if travel then travel.finish(false, self.status) end
+        options.message('warn', self.status)
+    end
+
+    local function nextMapApproach(trip, door)
+        if not trip.triedMapDoor then
+            trip.triedMapDoor = true
+            if read(function() return mq.TLO.Navigation.PathExists('door')() end) ~= false then
+                return 'door distance=12'
+            end
+        end
+        if not trip.mapApproaches then
+            local x = tonumber(read(function() return door.X() end))
+            local y = tonumber(read(function() return door.Y() end))
+            local z = tonumber(read(function() return door.Z() end))
+            if not x or not y or not z then return end
+
+            trip.mapApproaches = {}
+            for _, height in ipairs({-3, 0, -6}) do
+                for index = 0, 7 do
+                    local angle = index * math.pi / 4
+                    local point = string.format('locxyz %.3f %.3f %.3f',
+                        x + 10 * math.cos(angle), y + 10 * math.sin(angle), z + height)
+                    trip.mapApproaches[#trip.mapApproaches + 1] = point
+                end
+            end
+            trip.mapApproachIndex = 1
+        end
+        for index = trip.mapApproachIndex, #trip.mapApproaches do
+            trip.mapApproachIndex = index + 1
+            local point = trip.mapApproaches[index]
+            if read(function() return mq.TLO.Navigation.PathExists(point)() end) == true then
+                return point .. ' distance=2'
+            end
+        end
+    end
+
+    local startTravelWalk
+
+    local function bazaarStairPosition()
+        local me = mq.TLO.Me
+        return tonumber(read(function() return me.X() end)),
+            tonumber(read(function() return me.Y() end)),
+            tonumber(read(function() return me.Z() end))
+    end
+
+    function self:beginTravel(destination, finish, hubCommand, beforeHubTravel)
+        if self.trip or options.navActive() or (options.navPaused and options.navPaused()) then return false end
+        local wnd = window('WaypointsWnd')
+        local short = read(function() return mq.TLO.Zone.ShortName() end)
+        local atBazaar = short == 'bazaar'
+        local onFoot = short ~= nil and short == destination.startOnFoot
+        local mapOpen = open(wnd)
+        if not onFoot and short and not atBazaar and not mapOpen and destination.walkPath and destination.route then
+            local path = destination.walkPath()
+            onFoot = path ~= nil and #path == 1
+        end
+        if not onFoot and not mapOpen and not atBazaar and hubCommand == '' then
+            return false, 'Set your RatQuest Bazaar travel command in the Epic Farm Travel tab.'
+        end
+        if not onFoot and not mapOpen and not atBazaar and beforeHubTravel then
+            local wait = beforeHubTravel()
+            if wait then return false, wait, true end
+        end
+        local trip = {
+            travel = {arrived = destination.arrived, finish = finish, names = destination.names,
+                rank = destination.rank, route = destination.route},
+            continent = destination.continent, waypoint = destination.names[1],
+        }
+        self.trip = trip
+        if onFoot then
+            stage(trip, 'walkStart', 30000)
+            self.status = 'Preparing to walk to the entrance.'
+        elseif mapOpen then
+            stage(trip, 'waypoint', destination.rank and 35000 or 12000)
+            self.status = 'Selecting ' .. trip.waypoint .. '.'
+        elseif atBazaar then
+            stage(trip, 'door', 20000)
+            mq.cmd('/doortarget IT20015')
+            self.status = 'Locating the Bazaar Magic Map.'
+        else
+            stage(trip, 'bazaar', 45000)
+            mq.cmd(hubCommand)
+            self.status = 'Traveling to the Bazaar Magic Map.'
+        end
+        return true
+    end
+
+    function self:begin(zone, mythicTitle, checkpoint, epicFarm)
+        local settings = options.settings()
+        if self.trip or not settings.enabled then return false end
+        local _, instance = tostring(zone):match('^(%d+):(%d+)$')
+        local inInstance = instance and tonumber(instance) > 0
+        if not inInstance and not epicFarm then
+            self.status = 'Expedition return requires an active instance.'
+            options.message('warn', self.status)
+            return false
+        end
+        if inInstance then
+            self.lastDestination = {zone = zone, mythicTitle = mythicTitle, checkpoint = checkpoint, epicFarm = epicFarm}
+            settings.lastReturn = {zone = zone, mythicTitle = mythicTitle, epicFarm = epicFarm}
+            options.dirty()
+        end
+        self.trip = {
+            zone = zone,
+            needsEcho = inInstance,
+            epicOpenWorld = (not inInstance and epicFarm == true) or nil,
+            waypoint = inInstance and 'Expedition' or 'Epic Farm',
+            mythicTitle = mythicTitle,
+            checkpoint = checkpoint,
+            epicFarm = epicFarm,
+        }
+        stage(self.trip, 'respawn', 90000)
+        self.status = 'Waiting for the Bind Location respawn option.'
+        return true
+    end
+
+    function self:retryDestination()
+        local previous = self.lastDestination or options.settings().lastReturn
+        local instance = type(previous) == 'table' and tostring(previous.zone):match('^%d+:(%d+)$')
+        if instance and tonumber(instance) > 0 then return previous end
+    end
+
+    function self:retryAvailable(zone)
+        local previous = self:retryDestination()
+        return not self.trip and previous ~= nil and zone ~= nil and zone ~= previous.zone
+            and options.settings().enabled and options.canRetry()
+    end
+
+    function self:retry(zone)
+        if not self:retryAvailable(zone) then return false end
+        local previous = self:retryDestination()
+        if not self:begin(previous.zone, previous.mythicTitle, previous.checkpoint, previous.epicFarm) then return false end
+        self.status = 'Retrying expedition return.'
+        return true
+    end
+
+    function self:zoning()
+        local trip = self.trip
+        if not trip then return end
+        if trip.forward then mq.cmd('/keypress forward'); trip.forward = nil end
+        if trip.phase == 'arrive' or trip.phase == 'expedition' then trip.sawZoning = true end
+        if trip.phase == 'respawn' then trip.sawRespawnZoning = true end
+    end
+
+    local function ensureSoloAutoAcceptMap(trip, wnd, label)
+        local groupChecked = read(function() return wnd.Child('GroupCheckbox').Checked() end) ~= false
+        local autoChecked = read(function() return wnd.Child('AutoAcceptCheckbox').Checked() end) == true
+        if not groupChecked and autoChecked then return true end
+        if not trip.fixedMapFlags then
+            trip.fixedMapFlags = true
+            if groupChecked then notify('WaypointsWnd', 'GroupCheckbox', 'leftmouseup') end
+            if not autoChecked then notify('WaypointsWnd', 'AutoAcceptCheckbox', 'leftmouseup') end
+            self.status = 'Configuring Attune the Map (Port Group off, Auto-Confirm on).'
+            return false
+        end
+        self:cancel(label .. ' needs Port Group off and Auto-Confirm on in Attune the Map.')
+        return false
+    end
+
+    local function waypointSig(waypoints)
+        local n = tonumber(read(function() return waypoints.Items() end)) or 0
+        return string.format('%d:%s:%s', n, tostring(rowText(waypoints, 1) or ''), tostring(rowText(waypoints, n) or ''))
+    end
+
+    local function scanTravelWaypoints(trip, wnd, zone)
+        local continents, waypoints = wnd.Child('ContinentsList'), wnd.Child('WaypointsList')
+        local travel = trip.travel
+        if not travel.candidates then travel.candidates = {}; travel.continentIndex = 1 end
+        if not travel.candidateIndex then
+            local count = tonumber(read(function() return continents.Items() end)) or 0
+            if count == 0 then return end
+            local ci = travel.continentIndex
+            if ci <= count then
+                if tonumber(read(function() return continents.SelectedIndex() end)) ~= ci then
+                    travel.scanPrevSig = waypointSig(waypoints)
+                    travel.scanWaitUntil = mq.gettime() + 750
+                    notify('WaypointsWnd', 'ContinentsList', 'listselect ' .. ci)
+                    return
+                end
+                if travel.scanWaitUntil and mq.gettime() < travel.scanWaitUntil then
+                    local items = tonumber(read(function() return waypoints.Items() end)) or 0
+                    if items == 0 or waypointSig(waypoints) == travel.scanPrevSig then return end
+                end
+                travel.scanWaitUntil, travel.scanPrevSig = nil, nil
+                local current = read(function() return mq.TLO.Zone.ShortName() end)
+                for wi = 1, tonumber(read(function() return waypoints.Items() end)) or 0 do
+                    local label = rowText(waypoints, wi)
+                    local short, hops = travel.rank(label)
+                    if hops and short ~= current then
+                        travel.candidates[#travel.candidates + 1] = {continent = ci, row = wi, label = label, hops = hops}
+                    end
+                end
+                travel.continentIndex = ci + 1
+                return
+            end
+            table.sort(travel.candidates, function(a, b)
+                if a.hops ~= b.hops then return a.hops < b.hops end
+                if a.continent ~= b.continent then return a.continent < b.continent end
+                return a.row < b.row
+            end)
+            travel.candidateIndex = 1
+            stage(trip, 'waypoint', 45000)
+            self.status = 'Checking waypoints with the fewest crossings.'
+            return
+        end
+
+        local candidate = travel.candidates[travel.candidateIndex]
+        if not candidate then
+            self:cancel('No unlocked Magic Map waypoint has a mapped route to the destination.')
+            return
+        end
+        if tonumber(read(function() return continents.SelectedIndex() end)) ~= candidate.continent then
+            travel.selectWaitUntil = mq.gettime() + 1500
+            notify('WaypointsWnd', 'ContinentsList', 'listselect ' .. candidate.continent)
+            return
+        end
+        if rowText(waypoints, candidate.row) ~= candidate.label then
+            local found = exactRow(waypoints, candidate.label)
+            if found then
+                candidate.row = found
+            elseif mq.gettime() < (travel.selectWaitUntil or 0) then
+                return
+            else
+                travel.selectWaitUntil = nil
+                travel.candidateIndex = travel.candidateIndex + 1
+                return
+            end
+        end
+        travel.selectWaitUntil = nil
+        if tonumber(read(function() return waypoints.SelectedIndex() end)) ~= candidate.row then
+            notify('WaypointsWnd', 'WaypointsList', 'listselect ' .. candidate.row)
+            return
+        end
+        if read(function() return wnd.Child('SelectedWaypointButton').Enabled() end) ~= true then
+            travel.candidateIndex = travel.candidateIndex + 1
+            return
+        end
+        trip.departureZone, trip.sawZoning = zone, nil
+        trip.departureCheck = mq.gettime() + 12000
+        stage(trip, 'arrive', 90000)
+        self.status = 'Traveling via ' .. candidate.label .. '.'
+        notify('WaypointsWnd', 'SelectedWaypointButton', 'leftmouseup')
+    end
+
+    startTravelWalk = function(trip, zone)
+        local edge = trip.travel.route and trip.travel.route()
+        if not edge then
+            self:cancel('No mapped route from the arrival zone to the destination.')
+            return
+        end
+        if options.navActive() or (options.navPaused and options.navPaused()) then
+            self:cancel('Epic travel found another navigation route active.')
+            return
+        end
+        if edge.switch then
+            trip.walkEdge, trip.walkOrigin, trip.resumeWalk = edge, zone, nil
+            self.status = 'Targeting the entrance orb to ' .. edge[2] .. '.'
+            stage(trip, 'entrance', 5000)
+            mq.cmd('/doortarget ' .. edge.switch)
+            return
+        end
+        local navX, navY, navZ, navDist = edge[3], edge[4], edge[5], 2
+        if edge.zx and edge.zy and edge.zz then
+            local zCmd = string.format('locxyz %.3f %.3f %.3f', edge.zx, edge.zy, edge.zz)
+            if read(function() return mq.TLO.Navigation.MeshLoaded() end) ~= false
+                and read(function() return mq.TLO.Navigation.PathExists(zCmd)() end) == true then
+                navX, navY, navZ, navDist = edge.zx, edge.zy, edge.zz, 1
+            end
+        end
+        local cmd = string.format('locxyz %.3f %.3f %.3f', navX, navY, navZ)
+        if read(function() return mq.TLO.Navigation.MeshLoaded() end) == false
+            or read(function() return mq.TLO.Navigation.PathExists(cmd)() end) == false then
+            self:cancel('MQ2Nav cannot reach the mapped exit to ' .. edge[2] .. '.')
+            return
+        end
+        trip.walkEdge, trip.walkOrigin, trip.ownsNav, trip.resumeWalk = edge, zone, true, nil
+        trip.navGoalX, trip.navGoalY, trip.navGoalZ = navX, navY, navZ
+        local startX = read(function() return mq.TLO.Me.X() end)
+        local startY = read(function() return mq.TLO.Me.Y() end)
+        trip.approachX = startX and tonumber(startX) or nil
+        trip.approachY = startY and tonumber(startY) or nil
+        stage(trip, 'walk', 180000)
+        trip.nextPoll = mq.gettime() + 1000
+        self.status = 'Walking to the entrance to ' .. edge[2] .. '.'
+        mq.cmd(string.format('/nav %s distance=%d', cmd, navDist))
+    end
+
+    function self:pulse(dead, zone)
+        local trip = self.trip
+        if not trip then return false end
+        if trip.phase == 'bazaarStairs' and (dead
+            or read(function() return mq.TLO.Zone.ShortName() end) ~= 'bazaar' or options.inDanger()) then
+            self:cancel('Stopped walking the Bazaar stairs after an interruption.')
+            return false
+        end
+        if not trip.travel and not options.settings().enabled then
+            self:cancel()
+            return false
+        end
+        local now = mq.gettime()
+        if now >= trip.deadline then
+            self:cancel('RatQuest return timed out. Last step: ' .. self.status)
+            return false
+        end
+        if now < trip.nextPoll then return true end
+        trip.nextPoll = now + 250
+
+        if dead then
+            trip.observedDead = true
+            if trip.phase ~= 'respawn' or trip.respawnClicked then return true end
+            local wnd = window('RespawnWnd')
+            if not open(wnd) then return true end
+            local list = wnd.Child('RW_OptionsList')
+            local bind = exactRow(list, 'Bind Location')
+            if not bind then return true end
+            if selected(list) ~= 'Bind Location' then
+                notify('RespawnWnd', 'RW_OptionsList', 'listselect ' .. bind)
+            elseif read(function() return wnd.Child('RW_SelectButton').Enabled() end) == true then
+                trip.respawnClicked = true
+                self.status = 'Respawning at Bind Location.'
+                notify('RespawnWnd', 'RW_SelectButton', 'leftmouseup')
+            end
+            return true
+        end
+        if not zone then return true end
+        -- Complete destination arrival immediately even if a hostile zone-in mob aggros on arrival (e.g. Plane of Fear).
+        if trip.travel and trip.phase == 'arrive' and zone ~= trip.departureZone and trip.travel.arrived() then
+            self.trip = nil
+            self.status = 'Arrived at ' .. tostring(trip.waypoint or 'destination') .. '.'
+            trip.travel.finish(true, self.status)
+            return false
+        elseif trip.travel and (trip.phase == 'walk' or trip.phase == 'cross' or trip.phase == 'entrance')
+            and zone ~= trip.walkOrigin and trip.travel.arrived() then
+            if trip.forward then mq.cmd('/keypress forward'); trip.forward = nil end
+            if trip.ownsNav and options.navActive() then mq.cmd('/nav stop') end
+            trip.ownsNav = nil
+            self.trip = nil
+            self.status = 'Reached the epic destination.'
+            trip.travel.finish(true, self.status)
+            return false
+        end
+
+        local atReturnedInstance = not trip.travel and (trip.phase == 'expedition' or trip.phase == 'resume') and zone == trip.zone
+        local walking = trip.travel and (trip.phase == 'walk' or trip.phase == 'cross')
+        if not atReturnedInstance and options.inDanger() then
+            if walking then
+                if trip.phase == 'walk' and zone == trip.walkOrigin and not options.navActive()
+                    and not (options.navPaused and options.navPaused()) then
+                    trip.resumeWalk = true
+                    trip.deadline = math.max(trip.deadline, now + 5000)
+                    self.status = 'MQ2Nav interrupted. Holding the epic route until safe.'
+                    return false
+                end
+            elseif trip.travel then
+                return true
+            else
+                if trip.ownsNav then
+                    self:cancel('RatQuest return stopped after combat interrupted navigation.')
+                    return false
+                end
+                return true
+            end
+        elseif trip.resumeWalk and zone == trip.walkOrigin then
+            if options.navActive() or (options.navPaused and options.navPaused()) then return false end
+            startTravelWalk(trip, zone)
+            return self.trip ~= nil
+        end
+
+        if trip.phase == 'walkStart' then
+            startTravelWalk(trip, zone)
+            return self.trip ~= nil
+        end
+
+        if trip.phase == 'expeditionHub' then
+            if read(function() return mq.TLO.Me.AltAbilityReady('Bazaar and Back')() end) ~= false then
+                stage(trip, 'bazaar', 45000)
+                self.status = 'Traveling to the Bazaar Magic Map.'
+                if options.onBazaarAA then options.onBazaarAA() end
+                mq.cmd('/alt act 331')
+            end
+            return true
+        end
+
+        if trip.phase == 'bazaar' then
+            if read(function() return mq.TLO.Zone.ShortName() end) == 'bazaar' then
+                stage(trip, 'door', 20000)
+                mq.cmd('/doortarget IT20015')
+                self.status = 'Locating the Bazaar Magic Map.'
+            end
+            return true
+        end
+
+        if trip.phase == 'respawn' then
+            if trip.epicOpenWorld then
+                if trip.observedDead or trip.sawRespawnZoning or zone ~= trip.zone then
+                    self.trip = nil
+                    if options.resume(zone, nil, nil, nil, true) then
+                        self.status = 'Respawned at bind. Resuming Epic Farm travel.'
+                        options.message('success', self.status)
+                    else
+                        self.status = 'Respawned at bind, but Epic Farm could not resume.'
+                        options.message('warn', self.status)
+                    end
+                    return false
+                end
+                return true
+            end
+            if zone == trip.zone then
+                if trip.observedDead or trip.sawRespawnZoning then
+                    stage(trip, 'resume', 30000)
+                    self.status = 'Back in the original zone. Checking Hunt objectives.'
+                end
+                return true
+            end
+            if open(window('WaypointsWnd')) then
+                stage(trip, 'waypoint', 20000)
+                self.status = 'Checking Travel to Expedition.'
+                return true
+            end
+            if read(function() return mq.TLO.Zone.ShortName() end) ~= 'bazaar' then
+                stage(trip, 'expeditionHub', 150000)
+                self.status = 'Waiting for Bazaar and Back.'
+                return true
+            end
+            self.status = 'Locating the Magic Map door.'
+            stage(trip, 'door', 20000)
+            trip.nextDoorTarget = now + 750
+            mq.cmd('/doortarget IT20015')
+            options.message('info', self.status)
+            return true
+        end
+
+        local wnd = window('WaypointsWnd')
+        if trip.phase == 'bazaarStairs' then
+            local x, y, z = bazaarStairPosition()
+            if open(wnd) or (y and y <= -216 and z and z > -5) then
+                mq.cmd('/keypress forward')
+                trip.forward = nil
+                trip.triedMapDoor, trip.mapApproaches, trip.nextNavRetry = nil, nil, nil
+                stage(trip, 'door', 15000)
+            elseif not x or not y or x < -187 or x > -163 or y > -142 then
+                self:cancel('Left the Bazaar stair approach before reaching the landing.')
+                return false
+            end
+        elseif trip.phase == 'door' or trip.phase == 'navigate' or trip.phase == 'open' then
+            if open(wnd) then
+                if trip.ownsNav and options.navActive() then mq.cmd('/nav stop') end
+                trip.ownsNav = nil
+                stage(trip, 'waypoint', trip.travel and trip.travel.rank and 35000 or 15000)
+                self.status = 'Selecting the saved waypoint.'
+                return true
+            end
+            local door = mq.TLO.DoorTarget
+            local name = read(function() return door.Name() end)
+            if type(name) ~= 'string' or name:upper() ~= 'IT20015' then
+                if now >= (trip.nextDoorTarget or 0) then
+                    trip.nextDoorTarget = now + 750
+                    mq.cmd('/doortarget IT20015')
+                end
+                return true
+            end
+            local distance = tonumber(read(function() return door.Distance3D() end))
+            if trip.phase == 'open' then
+                if distance and distance <= 18 and trip.doorClicks < 3 and now >= trip.nextClick then
+                    trip.doorClicks = trip.doorClicks + 1
+                    trip.nextClick = now + 1500
+                    mq.cmd('/click left door')
+                end
+                return true
+            end
+            if distance and distance <= 18 then
+                if trip.ownsNav and options.navActive() then mq.cmd('/nav stop') end
+                trip.ownsNav = nil
+                if read(function() return mq.TLO.Me.Sitting() end) == true then mq.cmd('/stand') end
+                stage(trip, 'open', 10000)
+                trip.doorClicks, trip.nextClick = 1, now + 1500
+                self.status = 'Opening the Magic Map.'
+                mq.cmd('/click left door')
+            elseif trip.phase == 'door' or (not options.navActive() and now >= (trip.nextNavRetry or 0)) then
+                if trip.phase == 'door' and options.navActive() then
+                    self:cancel('RatQuest return found another navigation route active.')
+                    return false
+                end
+                if read(function() return mq.TLO.Me.Sitting() end) == true then mq.cmd('/stand') end
+                if trip.phase == 'door' then stage(trip, 'navigate', 45000) end
+                if options.navPaused and options.navPaused() then return true end
+                local approach = nextMapApproach(trip, door)
+                if not approach then
+                    local x, y, z = bazaarStairPosition()
+                    -- MeshGenerator displays these stair coordinates in Y, X, Z order.
+                    if not trip.triedBazaarStairs and read(function() return mq.TLO.Zone.ShortName() end) == 'bazaar'
+                        and x and x >= -187 and x <= -163 and y and y >= -216 and y <= -145
+                        and z and z >= -25 and z <= 15 then
+                        trip.triedBazaarStairs, trip.forward, trip.ownsNav = true, true, nil
+                        stage(trip, 'bazaarStairs', 8000)
+                        self.status = 'Walking up the Bazaar stairs.'
+                        mq.cmd('/face fast nolook loc -222,-173')
+                        mq.cmd('/keypress forward hold')
+                        return true
+                    end
+                    self:cancel('MQ2Nav cannot reach the Bazaar Magic Map or nearby click range.')
+                    return false
+                end
+                trip.nextNavRetry = now + 3000
+                self.status = 'Approaching the Bazaar Magic Map.'
+                trip.ownsNav = true
+                mq.cmd('/nav ' .. approach)
+            end
+        elseif trip.phase == 'waypoint' and open(wnd) then
+            if trip.travel and trip.travel.rank then
+                if not ensureSoloAutoAcceptMap(trip, wnd, 'Epic travel') then
+                    return self.trip ~= nil
+                end
+                scanTravelWaypoints(trip, wnd, zone)
+                return self.trip ~= nil
+            end
+            if not trip.travel then
+                if options.expedition and options.expedition.tryTravel(mq, wnd, trip) then
+                    trip.departureZone = zone
+                    stage(trip, 'expedition', 90000)
+                    self.status = 'Waiting for expedition arrival.'
+                else
+                    self.status = 'Travel to Expedition is unavailable. Check the expedition, Port Group and Auto-Confirm.'
+                end
+                return true
+            end
+            local continents, waypoints = wnd.Child('ContinentsList'), wnd.Child('WaypointsList')
+            local continent = exactRow(continents, trip.continent)
+            if not continent then return true end
+            if selected(continents) ~= trip.continent then
+                notify('WaypointsWnd', 'ContinentsList', 'listselect ' .. continent)
+                return true
+            end
+            local waypoint = exactRow(waypoints, trip.waypoint)
+            if trip.travel and not waypoint then
+                for _, name in ipairs(trip.travel.names) do
+                    waypoint = exactRow(waypoints, name)
+                    if waypoint then trip.waypoint = name; break end
+                end
+            end
+            if not waypoint then
+                if trip.travel then self.status = 'Waypoint not listed: ' .. trip.waypoint .. '.' end
+                return true
+            end
+            if selected(waypoints) ~= trip.waypoint then
+                notify('WaypointsWnd', 'WaypointsList', 'listselect ' .. waypoint)
+                return true
+            end
+            if not ensureSoloAutoAcceptMap(trip, wnd, 'RatQuest return') then
+                return self.trip ~= nil
+            end
+            if read(function() return wnd.Child('SelectedWaypointButton').Enabled() end) ~= true then
+                if trip.travel then self.status = 'Waypoint unavailable or not learned: ' .. trip.waypoint .. '.' end
+                return true
+            end
+            trip.departureZone = zone
+            stage(trip, 'arrive', 90000)
+            self.status = 'Waiting for waypoint arrival.'
+            notify('WaypointsWnd', 'SelectedWaypointButton', 'leftmouseup')
+        elseif trip.phase == 'expedition' then
+            if zone == trip.zone then
+                stage(trip, 'resume', 30000)
+                self.status = 'Expedition reached the original instance.'
+            elseif zone ~= trip.departureZone then
+                self:cancel('Travel to Expedition arrived outside the original Hunt instance.')
+                return false
+            end
+        elseif trip.phase == 'arrive' and trip.travel and trip.travel.rank and not trip.sawZoning
+            and zone == trip.departureZone and now >= trip.departureCheck then
+            trip.travel.candidateIndex = trip.travel.candidateIndex + 1
+            if not trip.travel.candidates[trip.travel.candidateIndex] then
+                self:cancel('No unlocked Magic Map waypoint has a known walking route to the destination.')
+                return false
+            elseif open(wnd) then
+                stage(trip, 'waypoint', 45000)
+                self.status = 'Waypoint did not depart. Trying the next one.'
+            elseif read(function() return mq.TLO.Zone.ShortName() end) == 'bazaar' then
+                stage(trip, 'door', 45000)
+                mq.cmd('/doortarget IT20015')
+                trip.triedMapDoor, trip.mapApproaches, trip.mapApproachIndex = nil, nil, nil
+                self.status = 'Reopening the Magic Map to try the next waypoint.'
+            else
+                self:cancel('The Magic Map closed before travel. Restart from the Bazaar to try the remaining waypoints.')
+                return false
+            end
+        elseif trip.travel and (trip.phase == 'walk' or trip.phase == 'cross' or trip.phase == 'entrance') then
+            if zone ~= trip.walkOrigin then
+                if trip.forward then mq.cmd('/keypress forward'); trip.forward = nil end
+                if trip.ownsNav and options.navActive() then mq.cmd('/nav stop') end
+                trip.ownsNav = nil
+                if trip.travel.arrived() then
+                    self.trip = nil
+                    self.status = 'Reached the epic destination.'
+                    trip.travel.finish(true, self.status)
+                    return false
+                end
+                startTravelWalk(trip, zone)
+                return self.trip ~= nil
+            elseif trip.phase == 'entrance' then
+                local door = mq.TLO.DoorTarget
+                local name = tostring(read(function() return door.Name() end) or '')
+                local distance = tonumber(read(function() return door.Distance3D() end))
+                if name:lower() ~= trip.walkEdge.switch:lower() or not distance then return true end
+                if distance <= 18 then
+                    if trip.ownsNav and options.navActive() then mq.cmd('/nav stop') end
+                    trip.ownsNav = nil
+                    self.status = 'Clicking the entrance orb to ' .. trip.walkEdge[2] .. '.'
+                    stage(trip, 'cross', 30000)
+                    mq.cmd('/click left door')
+                elseif not trip.ownsNav and not options.navActive() and not (options.navPaused and options.navPaused()) then
+                    trip.ownsNav = true
+                    self.status = 'Navigating to the entrance orb to ' .. trip.walkEdge[2] .. '.'
+                    stage(trip, 'entrance', 180000)
+                    trip.nextPoll = now + 2000
+                    mq.cmd('/nav door distance=12')
+                elseif trip.ownsNav and not options.navActive() and not (options.navPaused and options.navPaused()) then
+                    self:cancel('MQ2Nav stopped outside click range of the entrance orb to ' .. trip.walkEdge[2] .. '.')
+                    return false
+                end
+            elseif trip.phase == 'walk' and options.navActive() then
+                local me, edge = mq.TLO.Me, trip.walkEdge
+                local x, y = tonumber(read(function() return me.X() end)), tonumber(read(function() return me.Y() end))
+                if x and y then
+                    local gx, gy = edge.zx or edge[3], edge.zy or edge[4]
+                    local d2 = (gx - x) ^ 2 + (gy - y) ^ 2
+                    if d2 >= 324 and d2 <= 8100 then
+                        trip.approachX, trip.approachY = x, y
+                    end
+                end
+            elseif trip.phase == 'walk' and not options.navActive() and not (options.navPaused and options.navPaused()) then
+                local me, edge = mq.TLO.Me, trip.walkEdge
+                local x, y, z = tonumber(read(function() return me.X() end)),
+                    tonumber(read(function() return me.Y() end)), tonumber(read(function() return me.Z() end))
+                if not x or not y or not z then return true end
+                local gx = trip.navGoalX or edge[3]
+                local gy = trip.navGoalY or edge[4]
+                local gz = trip.navGoalZ or edge[5]
+                local dx, dy, dz = gx - x, gy - y, gz - z
+                if dx * dx + dy * dy > 2025 or math.abs(dz) > 95 then
+                    self:cancel('MQ2Nav stopped before reaching the exit to ' .. edge[2] .. '.')
+                    return false
+                end
+                local zx, zy = edge.zx or edge[3], edge.zy or edge[4]
+                local ux, uy
+                if edge.zx and edge.zy and ((edge.zx - edge[3]) ^ 2 + (edge.zy - edge[4]) ^ 2 >= 9) then
+                    local vx, vy = edge.zx - edge[3], edge.zy - edge[4]
+                    local len = math.sqrt(vx * vx + vy * vy)
+                    ux, uy = vx / len, vy / len
+                elseif trip.approachX and trip.approachY and ((zx - trip.approachX) ^ 2 + (zy - trip.approachY) ^ 2 >= 9) then
+                    local vx, vy = zx - trip.approachX, zy - trip.approachY
+                    local len = math.sqrt(vx * vx + vy * vy)
+                    ux, uy = vx / len, vy / len
+                end
+                local aimX, aimY
+                if (zx - x) ^ 2 + (zy - y) ^ 2 >= 25 then
+                    aimX = zx + (ux or 0) * 16
+                    aimY = zy + (uy or 0) * 16
+                elseif ux and uy then
+                    aimX = zx + ux * 80
+                    aimY = zy + uy * 80
+                end
+                if aimX and aimY then
+                    mq.cmd(string.format('/face fast nolook loc %.2f,%.2f', aimY, aimX))
+                end
+                trip.crossUX, trip.crossUY = ux, uy
+                trip.crossZX, trip.crossZY = zx, zy
+                trip.crossLastX, trip.crossLastY = x, y
+                trip.crossCheckAt = now + 1500
+                trip.crossNudge = 0
+                trip.reaimedPastEdge = nil
+                trip.forward = true
+                self.status = 'Crossing the zone line into ' .. edge[2] .. '.'
+                stage(trip, 'cross', 12000)
+                mq.cmd('/keypress forward hold')
+            elseif trip.phase == 'cross' then
+                local me, edge = mq.TLO.Me, trip.walkEdge
+                local x, y = tonumber(read(function() return me.X() end)), tonumber(read(function() return me.Y() end))
+                local zx, zy = trip.crossZX or edge.zx or edge[3], trip.crossZY or edge.zy or edge[4]
+                if x and y and not trip.reaimedPastEdge and trip.crossUX and trip.crossUY
+                    and (zx - x) ^ 2 + (zy - y) ^ 2 < 25 then
+                    trip.reaimedPastEdge = true
+                    mq.cmd(string.format('/face fast nolook loc %.2f,%.2f', zy + trip.crossUY * 80, zx + trip.crossUX * 80))
+                end
+                local sw = read(function() return mq.TLO.Switch('nearest') end)
+                local swDist = sw and tonumber(read(function() return sw.Distance3D() end))
+                if swDist and swDist <= 18 and read(function() return sw.Open() end) == false
+                    and now >= (trip.nextCrossDoorAt or 0) then
+                    trip.nextCrossDoorAt = now + 2500
+                    mq.cmd('/doortarget')
+                    mq.cmd('/click left door')
+                end
+                if read(function() return me.Moving() end) == false then
+                    mq.cmd('/keypress forward hold')
+                end
+                if x and y and trip.crossLastX and trip.crossLastY and now >= (trip.crossCheckAt or 0) then
+                    if (x - trip.crossLastX) ^ 2 + (y - trip.crossLastY) ^ 2 < 2.25 then
+                        trip.crossNudge = (trip.crossNudge or 0) + 1
+                        mq.cmd('/keypress jump')
+                        if trip.crossUX and trip.crossUY and trip.crossNudge >= 2 then
+                            local angle = ((trip.crossNudge % 2 == 0) and 1 or -1) * 0.32
+                            local ca, sa = math.cos(angle), math.sin(angle)
+                            local rx = trip.crossUX * ca - trip.crossUY * sa
+                            local ry = trip.crossUX * sa + trip.crossUY * ca
+                            mq.cmd(string.format('/face fast nolook loc %.2f,%.2f', y + ry * 60, x + rx * 60))
+                            mq.cmd('/keypress forward hold')
+                        end
+                    end
+                    trip.crossLastX, trip.crossLastY = x, y
+                    trip.crossCheckAt = now + 1500
+                end
+            end
+        elseif trip.phase == 'arrive' and (zone ~= trip.departureZone or (not trip.travel and trip.sawZoning)) then
+            if trip.travel then
+                if trip.travel.arrived() then
+                    self.trip = nil
+                    self.status = 'Arrived at ' .. trip.waypoint .. '.'
+                    trip.travel.finish(true, self.status)
+                elseif trip.travel.route then
+                    startTravelWalk(trip, zone)
+                    return self.trip ~= nil
+                else
+                    self:cancel('Waypoint reached a different zone than expected: ' .. trip.waypoint .. '.')
+                end
+                return false
+            end
+        elseif trip.phase == 'resume' and zone == trip.zone then
+            local ready, reason, terminal, crawl = options.readyToResume(trip.mythicTitle)
+            if not ready then
+                if terminal then
+                    self:cancel(reason)
+                    return false
+                end
+                self.status = reason
+                trip.nextPoll = now + 750
+                return true
+            end
+            self.trip = nil
+            if options.resume(zone, trip.mythicTitle, trip.checkpoint, crawl, trip.epicFarm) then
+                self.lastDestination = nil
+                options.settings().lastReturn = nil
+                options.dirty()
+                self.status = 'Returned to ' .. trip.waypoint .. '. Hunt resumed.'
+                options.message('success', self.status)
+            else
+                self.status = 'Returned to ' .. trip.waypoint .. '. Hunt could not resume.'
+                options.message('warn', self.status)
+            end
+            return false
+        end
+        return true
+    end
+
+    return self
+end
+
+return Return

@@ -39,3 +39,6 @@ luac.out
 *.x86_64
 *.hex
 
+/Lua/eqprogression-epics
+Lua/DroidBot/EPIC_ROUTES.md
+/Lua/DroidBot/tests
