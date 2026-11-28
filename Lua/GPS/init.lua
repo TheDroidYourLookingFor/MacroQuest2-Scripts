@@ -8,6 +8,8 @@ end
 
 local planner = loadModule('route')
 local data = loadModule('zones')
+local updaterChunk = loadfile(mq.luaDir .. '/GPS/update.lua')
+local updater = updaterChunk and updaterChunk()
 local names, exits = planner.index(data, mq.luaDir .. '/../resources/ZoneGuide.yaml')
 local running, query, selected, trip, request = true, '', nil, nil, nil
 local pauseRequested = false
@@ -982,6 +984,7 @@ local function draw()
         local showSettings
         settingsOpen, showSettings = ImGui.Begin('GPS Settings###RatQuestGPSSettings', settingsOpen)
         if showSettings then
+            if updater then updater.draw(mq, ImGui, 'GPS') end
             preferMap = ImGui.Checkbox('Prefer Bazaar Magic Map for multi-zone routes', preferMap)
             if #history > 1 and ImGui.CollapsingHeader('Visited zones') then
                 if ImGui.BeginChild('##gpsHistory', 0, 100, true) then
@@ -1019,6 +1022,7 @@ mq.bind('/gps', function(args)
 end)
 mq.imgui.init('RatQuestGPS', draw)
 while running do
+    if updater then updater.pulse(mq, 'GPS') end
     if request ~= nil then
         local nextRequest = request
         request = nil

@@ -14216,6 +14216,12 @@ function drawSettingsTab()
         config.castTimeoutMs   = track(ImGui.SliderInt('Cast timeout (ms)', config.castTimeoutMs, 5000, 60000), config.castTimeoutMs)
     end
 
+    if state.scriptUpdater and collapsible('Software Updates', true) then
+        ImGui.TextDisabled('Installed version: ' .. APP_VERSION)
+        wrappedText('Automatic checks only notify you. After installing an update, restart DroidBot.')
+        state.scriptUpdater.draw(mq, ImGui, 'DroidBot')
+    end
+
     if collapsible('Movement Engine') then
         drawMovementModeCombo('Movement engine##settingsmovementengine')
         wrappedTextColored(0.65, 0.65, 0.65, 1.0,
@@ -17612,7 +17618,12 @@ end
 
 state.lastScan = state.lastScan or 0
 state.saveDebounceMs = state.saveDebounceMs or 500
+if mq.luaDir then
+    local chunk = loadfile(mq.luaDir .. '/DroidBot/update.lua')
+    state.scriptUpdater = chunk and chunk()
+end
 while state.running do
+    if state.scriptUpdater then state.scriptUpdater.pulse(mq, 'DroidBot') end
     local profilePath = droidBotProfilePath()
     if profilePath and not state.configLoaded and not mq.TLO.Me.Zoning() then
         state.configProfilePath = profilePath
