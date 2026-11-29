@@ -58,7 +58,7 @@ function isDroidBotFeigning()
 end
 
 APP_NAME = 'Droid Bot'
-APP_VERSION = '0.6.1'
+APP_VERSION = '0.6.11'
 APP_TITLE = APP_NAME .. ' v' .. APP_VERSION
 APP_ECHO_PREFIX = '[' .. APP_NAME .. ']'
 
@@ -2237,7 +2237,8 @@ local function waitForCast(startTimeoutMs, instantUsed)
         end
         if state.keepAttackDuringHeal then maintainHealAutoAttack(false) end
         observedCast = isCasting()
-        return observedCast or (instantUsed and instantUsed())
+        -- mq.delay errors unless this is a real boolean.
+        return (observedCast or (instantUsed and instantUsed())) and true or false
     end)
     if castClientUnavailable() then return false end
     if state.selfHealThroughRejected then return false end
@@ -2914,7 +2915,7 @@ function automaticPetAssistTarget()
     local id = tonumber(safeCall(function() return target.ID() end, nil)) or 0
     if id <= 0 or target.Type() ~= 'NPC' or not huntNpcHealth(target) or huntSpawnHasMaster(target) then return nil end
     local name = target.CleanName() or target.Name() or ''
-    if mobIsBlacklisted(name) or (config.huntProtectGuards ~= false and huntIsGuardName(name)) then return nil end
+    if mobIsBlacklisted(name) or huntGuardProtected(name) then return nil end
     local class = tostring(safeCall(function() return target.Class.Name() end, '') or ''):lower()
     if class:find('merchant', 1, true) or class:find('banker', 1, true)
         or class:find('guildmaster', 1, true) or class:find('tribute master', 1, true) then return nil end
@@ -3998,11 +3999,20 @@ function huntIsGuardName(name)
     return false
 end
 
+-- "Skip guards" is for city guards. Instances such as Mythic content have none.
+function huntGuardProtected(name)
+    if config.huntProtectGuards == false or not huntIsGuardName(name) then return false end
+    local zone = currentZoneKey and currentZoneKey()
+    local instance = tonumber(tostring(zone or ''):match(':(%d+)$'))
+    return not (instance and instance > 0)
+end
+
 function huntCanDefendAgainst(name)
     local epicFarm = DROID_EPIC_FARM and state.epicFarmActive and config.ratQuestEpicEnabled
     if epicFarm and DROID_EPIC_FARM.isProtectedTarget and DROID_EPIC_FARM:isProtectedTarget(name) then return false end
     local epicPrimary = epicFarm and DROID_EPIC_FARM.isPrimaryTarget and DROID_EPIC_FARM:isPrimaryTarget(name)
-    if not epicPrimary and config.huntProtectGuards ~= false and huntIsGuardName(name) then return false end
+    -- Fight back against generic mobs such as "a Chetari guard"; only named guards stay protected.
+    if not epicPrimary and huntGuardProtected(name) and not tostring(name):match('^[Aa]n? ') then return false end
     return epicPrimary or config.huntDefendAgainstIgnored == true or not mobIsBlacklisted(name)
 end
 
@@ -4010,11 +4020,11 @@ function huntTargetAllowed(name, level, minLevel, maxLevel, playerLevel, conColo
     local epicFarm = DROID_EPIC_FARM and state.epicFarmActive and config.ratQuestEpicEnabled
     if epicFarm then
         local epicPrimary = DROID_EPIC_FARM.isPrimaryTarget and DROID_EPIC_FARM:isPrimaryTarget(name)
-        if not epicPrimary and config.huntProtectGuards ~= false and huntIsGuardName(name) then return false end
+        if not epicPrimary and huntGuardProtected(name) then return false end
         return DROID_EPIC_FARM:allows(name) == true
     end
     if level > 0 and (level < minLevel or level > maxLevel) then return false end
-    if config.huntProtectGuards ~= false and huntIsGuardName(name) then return false end
+    if huntGuardProtected(name) then return false end
     conColor = trim(tostring(conColor or '')):upper()
     if conColor == 'GREY' or conColor == 'GRAY' then
         local hunt = state.mythicHunt
@@ -4655,7 +4665,8 @@ end
 local function getCurrentHuntTarget()
     local targetId = tonumber(safeCall(function() return mq.TLO.Target.ID() end, 0) or 0) or 0
     if targetId <= 0 then return nil end
-    local defending = state.huntDefenderId == targetId
+    -- Pull filters never apply to a mob that is already attacking us.
+    local defending = state.huntDefenderId == targetId or huntIsAttackingMe(targetId)
     if huntAddIsControlled(targetId) or (not defending and mobIsTemporarilyIgnored(targetId)) then return nil end
 
     local targetType = safeCall(function() return mq.TLO.Target.Type() end, '') or ''
@@ -5197,7 +5208,7 @@ ensureHuntMeleeOnTarget = function(targetId)
     syncMQ2MeleeForHunt()
 
     targetId = tonumber(targetId) or 0
-    if state.huntDefenderId and state.huntDefenderId ~= targetId then return end
+    if state.huntDefenderId and state.huntDefenderId ~= targetId and not huntAggroIds()[targetId] then return end
     if not huntActionTargetMatches(targetId) or not huntPullsAllowTarget(targetId) or not huntSelectedFightReady(targetId) then return end
 
     local target = getCurrentHuntTarget()
@@ -5213,9 +5224,22 @@ ensureHuntMeleeOnTarget = function(targetId)
         maintainHuntMQ2Melee(nil)
         if not huntMeleeTargetReady(target, targetId) then return end
     elseif engaged and (maintainHuntMQ2Melee(target) or maintainHuntStick(target)) then
+        -- /stick does not always keep us facing the mob.
+        if huntMeleeNeedsFacing() then mq.cmd('/face fast') end
         return
     end
     if not huntMeleeTargetReady(target, targetId) then
+        -- Line of sight can read false in tight spots. If this mob is attacking
+        -- us from within reach, face it and swing while we reposition.
+        local reach = target.maxRange and target.maxRange > 0 and target.maxRange or config.huntDesiredDistance
+        if target.distance <= reach and huntAggroIds()[targetId] and not isDroidBotFeigning() then
+            ensureStandingForHunt()
+            if huntMeleeNeedsFacing() then mq.cmd('/face fast') end
+            if not mq.TLO.Me.Combat() then
+                mq.cmd(config.huntMeleeCmd)
+                bumpMetric('meleeCommands')
+            end
+        end
         if state.huntCampFightId == targetId then return end
         positionForHuntTarget(targetId, false)
         if not state.running or not config.huntEnabled or state.navInProgress or mq.TLO.Me.Zoning() then return end
@@ -5233,6 +5257,126 @@ ensureHuntMeleeOnTarget = function(targetId)
         bumpMetric('meleeCommands')
     end
     if not target.runner and not maintainHuntMQ2Melee(target) then maintainHuntStick(target) end
+end
+
+-- ============================================================
+-- COMBAT SAFETY NET
+-- ============================================================
+function huntIsAttackingMe(targetId)
+    if state.combatNetTargetId == targetId and mq.gettime() < (state.combatNetUntil or 0) then return true end
+    return huntAggroIds()[targetId] == true
+end
+
+-- Remembers who is hitting us, from chat. This works even when XTarget is empty.
+function noteDroidBotHit(line)
+    line = tostring(line or '')
+    local name = line:match('^(.-) tries to .- YOU, but') or line:match('^(.-) %a+ on YOU for ')
+        or line:match('^(.-) %a+ YOU for ')
+    if not name then return end
+    state.combatHits = state.combatHits or {}
+    state.combatHits[name:lower()] = mq.gettime()
+end
+
+local function combatNetCandidate(id, spawn, now, onXTarget)
+    if not id or id <= 0 or huntAddIsControlled(id) then return nil end
+    if safeCall(function() return spawn.Type() end, '') ~= 'NPC' then return nil end
+    local name = tostring(safeCall(function() return spawn.CleanName() end, '') or '')
+    local hitAt = state.combatHits and state.combatHits[name:lower()]
+    if not onXTarget and not (hitAt and now - hitAt < 4000) then return nil end
+    local distance = tonumber(safeCall(function() return spawn.Distance3D() end, nil))
+    local reach = tonumber(safeCall(function() return spawn.MaxRangeTo() end, nil))
+    if not reach or reach <= 0 then reach = tonumber(config.huntDesiredDistance) or 12 end
+    if not distance or distance > reach + 3 or not huntCanDefendAgainst(name) then return nil end
+    return {id = id, name = name, distance = distance}
+end
+
+local function findCombatNetAttacker(now)
+    local aggro = huntAggroIds()
+    local current = tonumber(mq.TLO.Target.ID()) or 0
+    if current > 0 then
+        local found = combatNetCandidate(current, mq.TLO.Target, now, aggro[current])
+        if found then return found end
+    end
+    local best
+    local function consider(found)
+        if found and (not best or found.distance < best.distance) then best = found end
+    end
+    for id in pairs(aggro) do
+        consider(combatNetCandidate(id, mq.TLO.Spawn(string.format('id %d', id)), now, true))
+    end
+    if not best and mq.TLO.NearestSpawn then
+        for index = 1, 8 do
+            local spawn = mq.TLO.NearestSpawn(string.format('%d,npc radius 60', index))
+            local id = tonumber(safeCall(function() return spawn.ID() end, nil))
+            if not id or id <= 0 then break end
+            consider(combatNetCandidate(id, spawn, now, false))
+        end
+    end
+    return best
+end
+
+-- Kept separate from the session log so it is written even when that is off.
+function droidBotCombatLog(text)
+    pcall(function()
+        local path = droidBotSessionLogPath():gsub('_session%.log$', '_combat.log')
+        local handle = io.open(path, 'a')
+        if not handle then return end
+        if (handle:seek('end') or 0) > 500000 then
+            handle:close()
+            handle = io.open(path, 'w')
+            if not handle then return end
+        end
+        handle:write(os.date('%Y-%m-%d %H:%M:%S'), ' v', tostring(APP_VERSION), ' ', text, '\n')
+        handle:close()
+    end)
+end
+
+-- Last line of defence, independent of the Hunt queue, heals and navigation: if
+-- a mob is attacking within reach and we are not swinging at it for 1.5 seconds,
+-- target it, face it and attack. Each rescue is logged with what was in the way.
+function pulseCombatSafetyNet(now)
+    local previous = state.combatNetPulseAt
+    state.combatNetPulseAt = now
+    if now - (state.combatNetCheckAt or -1000) < 250 then return end
+    local stalled = previous and now - previous or 0
+    state.combatNetCheckAt = now
+    if not state.running or not config.huntEnabled or not config.huntMelee or config.droidAssistEnabled
+        or state.huntCampReturning or state.bagVendorBusy or state.huntFeignRecovery or isDroidBotFeigning()
+        or mq.TLO.Me.Zoning() or (tonumber(safeCall(function() return mq.TLO.Me.PctHPs() end, 0)) or 0) <= 0
+        or (not config.ratQuestCastWhileMoving and isCasting()) then
+        state.combatNetSince = nil
+        return
+    end
+    local attacker = findCombatNetAttacker(now)
+    if not attacker then
+        state.combatNetSince = nil
+        return
+    end
+    if stalled > 3000 then droidBotCombatLog(string.format('main loop paused %d ms during combat', stalled)) end
+    local current = tonumber(mq.TLO.Target.ID()) or 0
+    local swinging = mq.TLO.Me.Combat() == true
+    if swinging and current == attacker.id and not huntMeleeNeedsFacing() then
+        state.combatNetSince = nil
+        return
+    end
+    state.combatNetSince = state.combatNetSince or now
+    if now - state.combatNetSince < 1500 or now - (state.combatNetActedAt or -1000) < 1000 then return end
+    -- Do not pull the target away from a spell that is being cast.
+    if current ~= attacker.id and isCasting() then return end
+    state.combatNetActedAt = now
+    droidBotCombatLog(string.format(
+        'rescue: %s id %d dist %.0f | target %d attack %s | defender %s engaged %s | heal queued %s nav %s casting %s | status %s',
+        attacker.name, attacker.id, attacker.distance, current, tostring(swinging),
+        tostring(state.huntDefenderId), tostring(state.huntLastTargetId), tostring(healIsPending()),
+        tostring(state.pendingNavRoute ~= nil or navigationActive()), tostring(isCasting()), tostring(state.huntStatus)))
+    state.combatNetTargetId, state.combatNetUntil = attacker.id, now + 5000
+    if state.pendingNavRoute then
+        finishNavigation(state.pendingNavRoute, false, 'Navigation cancelled: under attack.')
+    end
+    if current ~= attacker.id then mq.cmdf('/target id %d', attacker.id) end
+    ensureStandingForHunt()
+    mq.cmd('/face fast')
+    if not swinging then mq.cmd('/attack on') end
 end
 
 local checkMe, checkPet, checkSelfHealItems
@@ -5490,7 +5634,7 @@ local function sendDexWarpRelay(x, y, z, reason)
         if not state.running or mq.TLO.Me.Zoning() or isDroidBotFeigning() or currentZoneKey() ~= zone then return true end
         if reason == 'manual' then return false end
         preemptiveHealScan()
-        return not config.huntEnabled or healIsPending()
+        return (not config.huntEnabled or healIsPending()) and true or false
     end
     local sent = 0
     for _, row in ipairs(followers) do
@@ -7065,7 +7209,7 @@ local function clickSellAll(canConfirm)
 
     -- Give the sell/confirm window a moment to appear after the merchant opens.
     if not sellWindowOpen() then
-        mq.delay(2000, function() return sellWindowOpen() or (canConfirm and not canConfirm()) end)
+        mq.delay(2000, function() return sellWindowOpen() or (canConfirm ~= nil and not canConfirm()) end)
     end
     if not sellWindowOpen() then
         state.bagVendorStatus = 'Sale skipped: confirm window did not open.'
@@ -7793,7 +7937,7 @@ function castHuntAddControl(action)
             mq.delay(500, function()
                 if tonumber(mq.TLO.Target.ID()) ~= action.targetId or not state.running then return true end
                 remaining = tonumber(safeCall(function() return mq.TLO.Target.Mezzed.Duration.TotalSeconds() end, nil))
-                return remaining and remaining > 1
+                return remaining ~= nil and remaining > 1
             end)
             if remaining and remaining > 1 and tonumber(mq.TLO.Target.ID()) == action.targetId then
                 state.huntControlledAdds = state.huntControlledAdds or {}
@@ -9347,7 +9491,7 @@ function droidAssistTargetAllowed(target, targetName)
     if not target then return false end
     if config.huntSkipPets ~= false and huntSpawnHasMaster(target) then return false end
     local name = tostring(targetName or '')
-    if config.huntProtectGuards ~= false and huntIsGuardName(name) then return false end
+    if huntGuardProtected(name) then return false end
     if not config.huntDefendAgainstIgnored and mobIsBlacklisted(name) then return false end
     local class = tostring(safeCall(function() return target.Class.Name() end, '') or ''):lower()
     if class:find('merchant', 1, true) or class:find('banker', 1, true)
@@ -10560,7 +10704,8 @@ function drawDroidBotHuntRun()
         if ImGui.Button('Retry expedition return') then DROID_RATQUEST_RETURN:retry(currentZoneKey()) end
         sameLineIfRoom(110)
     end
-    if ImGui.Button(running and 'Stop Hunt' or 'Start Hunt') then
+    if drawDroidBotToneButton(running and 'Stop Hunt' or 'Start Hunt', running and UI.bad or UI.good,
+        ImGui.CalcTextSize('Start Hunt') + 24) then
         if running then
             setHealthWatchMode('manual')
             state.huntLastEngageX, state.huntLastEngageY, state.huntLastEngageZ = nil, nil, nil
@@ -10659,6 +10804,10 @@ function applyHealthWatchTheme()
     ImGui.PushStyleVar(ImGuiStyleVar.ChildRounding, 6)
     ImGui.PushStyleVar(ImGuiStyleVar.TabRounding, 4)
     ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, 6, 4)
+    ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, 8, 6)
+    ImGui.PushStyleVar(ImGuiStyleVar.GrabRounding, 4)
+    ImGui.PushStyleVar(ImGuiStyleVar.PopupRounding, 6)
+    ImGui.PushStyleVar(ImGuiStyleVar.ScrollbarRounding, 6)
 
     ImGui.PushStyleColor(ImGuiCol.WindowBg, theme.windowbg[1], theme.windowbg[2], theme.windowbg[3], alpha)
     ImGui.PushStyleColor(ImGuiCol.TitleBg, theme.bg[1], theme.bg[2], theme.bg[3], alpha)
@@ -10683,7 +10832,20 @@ function applyHealthWatchTheme()
     ImGui.PushStyleColor(ImGuiCol.CheckMark, UI.accent[1], UI.accent[2], UI.accent[3], UI.accent[4])
     ImGui.PushStyleColor(ImGuiCol.Separator, theme.hovered[1], theme.hovered[2], theme.hovered[3], theme.hovered[4])
 
-    return 5, 22
+    -- Cover the parts that would otherwise keep ImGui's default colours.
+    local function themed(id, rgb, a) ImGui.PushStyleColor(id, rgb[1], rgb[2], rgb[3], a) end
+    themed(ImGuiCol.TitleBgCollapsed, theme.bg, alpha)
+    themed(ImGuiCol.ScrollbarBg, theme.windowbg, 0)
+    themed(ImGuiCol.ScrollbarGrab, theme.button, 1)
+    themed(ImGuiCol.ScrollbarGrabHovered, theme.hovered, 1)
+    themed(ImGuiCol.ScrollbarGrabActive, theme.active, 1)
+    themed(ImGuiCol.SliderGrabActive, UI.accent, 1)
+    themed(ImGuiCol.ResizeGrip, UI.accent, 0.20)
+    themed(ImGuiCol.ResizeGripHovered, UI.accent, 0.60)
+    themed(ImGuiCol.ResizeGripActive, UI.accent, 0.90)
+    themed(ImGuiCol.TextSelectedBg, UI.accent, 0.35)
+
+    return 9, 32
 end
 
 function drawDroidBotThemePicker(current)
@@ -10725,6 +10887,16 @@ function drawDroidBotThemePicker(current)
     end
     ImGui.PopStyleVar()
     return current
+end
+
+-- Tinted button for primary start/stop actions.
+function drawDroidBotToneButton(label, tone, width)
+    ImGui.PushStyleColor(ImGuiCol.Button, tone[1] * 0.38, tone[2] * 0.38, tone[3] * 0.38, 1)
+    ImGui.PushStyleColor(ImGuiCol.ButtonHovered, tone[1] * 0.55, tone[2] * 0.55, tone[3] * 0.55, 1)
+    ImGui.PushStyleColor(ImGuiCol.ButtonActive, tone[1] * 0.30, tone[2] * 0.30, tone[3] * 0.30, 1)
+    local pressed = ImGui.Button(label, width or 0, 0)
+    ImGui.PopStyleColor(3)
+    return pressed
 end
 
 -- Bold-ish section header with an accent underline.
@@ -11520,10 +11692,9 @@ function drawTopSummary()
     ImGui.SameLine()
     if disableStart then ImGui.BeginDisabled() end
     local tone = returning and UI.warn or (active and UI.bad or UI.good)
-    ImGui.PushStyleColor(ImGuiCol.Button, tone[1] * 0.38, tone[2] * 0.38, tone[3] * 0.38, 1)
-    ImGui.PushStyleColor(ImGuiCol.ButtonHovered, tone[1] * 0.55, tone[2] * 0.55, tone[3] * 0.55, 1)
-    if ImGui.Button(returning and 'Cancel Return' or (active and 'Stop' or 'Start'), mainWidth, 0) then toggleCurrentMode() end
-    ImGui.PopStyleColor(2)
+    if drawDroidBotToneButton(returning and 'Cancel Return' or (active and 'Stop' or 'Start'), tone, mainWidth) then
+        toggleCurrentMode()
+    end
     if disableStart then ImGui.EndDisabled() end
     if width >= 430 then ImGui.SameLine() end
     if ImGui.Button('Save', 54, 0) then state.dirty = not saveConfig() end
@@ -12717,7 +12888,7 @@ local function ensurePackOpen(packIndex, canContinue)
     local wndName = 'pack' .. tostring(packIndex)
     if epicWindowOpen(wndName) then return true end
     mq.cmdf('/nomodkey /itemnotify %s rightmouseup', wndName)
-    mq.delay(1500, function() return epicWindowOpen(wndName) or (canContinue and not canContinue()) end)
+    mq.delay(1500, function() return epicWindowOpen(wndName) or (canContinue ~= nil and not canContinue()) end)
     return epicWindowOpen(wndName)
 end
 
@@ -12746,7 +12917,7 @@ local function pickupSingleEpicItem(loc, canContinue)
     end
     mq.delay(400, function() return epicCursorId() > 0 or epicWindowOpen('QuantityWnd') end)
     if epicWindowOpen('QuantityWnd') then acceptQuantityWnd(1) end
-    mq.delay(1200, function() return epicCursorId() > 0 or (canContinue and not canContinue()) end)
+    mq.delay(1200, function() return epicCursorId() > 0 or (canContinue ~= nil and not canContinue()) end)
     return epicCursorId() > 0
 end
 
@@ -14895,7 +15066,7 @@ function mythicSiegeTravelDestination(profile)
     end
     local destination = {
         continent = goal == 'sebilis' and 'Kunark' or 'Planes of Power',
-        startOnFoot = goal == 'sebilis' and 'trakanon' or nil,
+        startOnFoot = (goal == 'sebilis' and 'trakanon') or (goal == 'necropolis' and 'westwastes') or nil,
         names = profile.mapNames or {profile.name, 'The ' .. profile.name},
         arrived = function() return mythicProfileInZone(profile) end,
         rank = function(label)
@@ -16861,8 +17032,15 @@ function healthwatchCommand(...)
         state.eventLog = {}
         state.eventLogLastDrawEntry = nil
         echoStatus('success', 'Console cleared.')
+    elseif cmd == 'finishclick' then
+        if DROID_FINISH_SCREEN then
+            DROID_FINISH_SCREEN:arm()
+            echoStatus('info', 'Pressing CONTINUE in a few seconds.')
+        else
+            echoStatus('warn', 'The Mythic finish screen helper is only available on RatQuest.')
+        end
     elseif cmd == 'help' then
-        echoStatus('info', 'Commands: /droidbot [gui|mini|full|mode|movement|hunt|mythic|bags|assist|bots|form|camp|clearcamp|combat|preset|status|update|consoleclear] (/healthwatch also works).')
+        echoStatus('info', 'Commands: /droidbot [gui|mini|full|mode|movement|hunt|mythic|bags|assist|bots|form|camp|clearcamp|combat|preset|status|update|consoleclear|finishclick] (/healthwatch also works).')
     else
         echoStatus('warn', 'Unknown /droidbot option: %s. Use /droidbot help.', cmd)
     end
@@ -16935,6 +17113,7 @@ function drawDroidBotGuarded()
 end
 
 mq.imgui.init(APP_NAME, drawDroidBotGuarded)
+droidBotCombatLog('started')
 
 -- ============================================================
 -- MAIN LOOP
@@ -17053,6 +17232,10 @@ function loadEpicTravelNetwork(allowPoP)
         local _, exits = planner.index(data, mq.luaDir .. '/../resources/ZoneGuide.yaml')
         exits.trakanon = exits.trakanon or {}
         exits.trakanon[#exits.trakanon + 1] = {'trakanon', 'sebilis', -1573.18, -4764.19, -474.248, switch = 'HOWLER'}
+        -- Clickable tower. Two share this name, so it is targeted by ID.
+        exits.westwastes = exits.westwastes or {}
+        exits.westwastes[#exits.westwastes + 1] = {'westwastes', 'necropolis', 465.6, -2861.3, -200.5,
+            switch = 'ELECTMONU200', switchId = 57, stand = {428.04, -2872.21, -195.84}}
         local aliases, aliasRank, groups = {}, {}, {}
         local function register(label, short, rank)
             local key = normalize(label)
@@ -17147,6 +17330,13 @@ DROID_EPIC_CLASSES = {
 function loadRatQuestReturn()
     local server = safeCall(function() return mq.TLO.EverQuest.Server() end, '')
     if trim(tostring(server)):lower() ~= 'ratquest' then return end
+    local finishOK, finishScreen = loadDroidBotModule('finish_screen')
+    if finishOK and type(finishScreen) == 'table' and type(finishScreen.new) == 'function' then
+        DROID_FINISH_SCREEN = finishScreen.new(mq, {
+            busy = function() return isCasting() or next(huntAggroIds()) ~= nil end,
+            message = function(kind, text) echoStatus(kind, '%s', text) end,
+        })
+    end
     local ringsOK, rings = loadDroidBotModule('ratquest_waystones')
     if ringsOK and type(rings) == 'table' and type(rings.new) == 'function' then
         DROID_WAYSTONES = rings.new(mq, {
@@ -17258,6 +17448,8 @@ function markDroidBotDeathNotice()
 end
 
 mq.event('DroidDeathNotice', 'You have been slain by #*#!', markDroidBotDeathNotice)
+mq.event('DroidHitMe', '#*# YOU for #*# of damage#*#', noteDroidBotHit)
+mq.event('DroidMissedMe', '#*# tries to #*# YOU, but #*#', noteDroidBotHit)
 function markDroidMythicCleared(_, zone, kind)
     local hunt = state.mythicHunt
     local prefix = 'Mythic ' .. kind:gsub('^%l', string.upper) .. ': '
@@ -17302,6 +17494,10 @@ mq.event('DroidMythicTrialCleared', 'Mythic Trial: #1# is cleared!', function(li
 end)
 mq.event('DroidMythicSiegeCleared', 'Mythic Siege: #1# is cleared!', function(line, zone)
     markDroidMythicCleared(line, zone, 'siege')
+end)
+-- No leading wildcard, so another player quoting this line cannot trigger a click.
+mq.event('DroidMythicReward', 'Your Mythic reward, #*# has been placed in your inventory#*#', function()
+    if DROID_FINISH_SCREEN then DROID_FINISH_SCREEN:arm() end
 end)
 mq.event('DroidMythicSiegeOffer', '#*#', captureDroidMythicSiegeLinks, {keepLinks = true})
 mq.event('DroidMythicOffer', '#*#', function(line)
@@ -17419,6 +17615,8 @@ local loopOk, loopError = xpcall(function()
         mq.doevents('DroidMythicCleared')
         mq.doevents('DroidMythicTrialCleared')
         mq.doevents('DroidMythicSiegeCleared')
+        mq.doevents('DroidMythicReward')
+        if DROID_FINISH_SCREEN then DROID_FINISH_SCREEN:pulse() end
         -- These two events match every chat line. Discard them when idle so the
         -- pending queue cannot grow for the whole session.
         if state.mythicRepeat and (state.mythicRepeat.phase == 'echo' or state.mythicRepeat.phase == 'enter') then
@@ -17464,13 +17662,7 @@ local loopOk, loopError = xpcall(function()
             echoStatus('warn', 'Character or server changed. Restart DroidBot to load the new profile.')
             if config.huntEnabled or config.droidAssistEnabled then droidBotNotifyStop('character or server changed') end
         elseif DROID_RATQUEST_RETURN and DROID_RATQUEST_RETURN:pulse(false, currentZoneKey()) then
-            if next(huntAggroIds()) ~= nil then
-                local hp = tonumber(mq.TLO.Me.PctHPs()) or 0
-                checkSelfHealItems(hp)
-                checkMe(hp)
-                maintainHealAutoAttack(true)
-                processActions()
-            end
+            -- Nothing else runs while travelling: no fighting or heals, just get zoned.
             mq.delay(100)
         elseif state.configLoaded and tryHuntEmergencyFeign() then
             -- The next loop observes feign and runs the normal Hunt pause.
@@ -17542,6 +17734,9 @@ local loopOk, loopError = xpcall(function()
                     if arrived ~= nil then finishNavigation(route, arrived, reason) end
                 end
             end
+            mq.doevents('DroidHitMe')
+            mq.doevents('DroidMissedMe')
+            pulseCombatSafetyNet(mq.gettime())
             -- Keep health-critical actions ahead of optional positioning and casts.
             local healing = healIsPending()
             if healing then

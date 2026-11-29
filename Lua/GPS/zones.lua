@@ -786,7 +786,7 @@ return {
         {"droga", "nurga", 247.7824, -1380.0861, -191.9354, zx = 263, zy = -1406, zz = -191},
         {"dulak", "deadhills", -90.8728, -1169.4662, -31.998},
         {"dulak", "gunthak", 502, 553, 0, zx = 496.5, zy = 580.5, zz = 0},
-        {"dulak", "torgiran", -581, 787, 53, zx = -582.3, zy = 777, zz = 53},
+        {"dulak", "torgiran", -582.3, 767, 53, zx = -582.3, zy = 777, zz = 53},
         {"eastkarana", "beholder", -2018, 3626.875, 3.1592, zx = -2044, zy = 3611, zz = 7},
         {"eastkarana", "highpasshold", -8333.582, -3079.152, 691.4274},
         {"eastkarana", "northkarana", 1099.5467, 7.0321, -37.3416, zx = 1142, zy = 12.5, zz = -36},

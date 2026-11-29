@@ -43,8 +43,13 @@ function Return.new(mq, options)
         trip.nextPoll = mq.gettime() + 250
     end
 
+    local function releaseHeldKey(trip)
+        if trip.heldKey then mq.cmd('/keypress ' .. trip.heldKey); trip.heldKey = nil end
+    end
+
     function self:cancel(reason)
         if not self.trip then return end
+        releaseHeldKey(self.trip)
         if self.trip.ownsNav and (options.navActive() or (options.navPaused and options.navPaused())) then
             mq.cmd('/nav stop')
         end
@@ -89,7 +94,68 @@ function Return.new(mq, options)
         end
     end
 
+    -- MQ2Nav can keep running into objects missing from its mesh (Bazaar stall clutter).
+    -- Jump first; if still stuck, back off, sidestep (alternating) and route again.
+    local function unstickMapWalk(trip, now)
+        local function hold(key, duration)
+            trip.heldKey, trip.heldUntil = key, now + duration
+            mq.cmd('/keypress ' .. key .. ' hold')
+        end
+        if trip.heldKey then
+            if now < trip.heldUntil then return true end
+            local released = trip.heldKey
+            releaseHeldKey(trip)
+            if released == 'back' then
+                hold(trip.stuckCount % 2 == 0 and 'strafe_left' or 'strafe_right', 900)
+            else
+                trip.nextNavRetry = 0
+            end
+            return true
+        end
+        local me = mq.TLO.Me
+        local x = tonumber(read(function() return me.X() end))
+        local y = tonumber(read(function() return me.Y() end))
+        if not options.navActive() or (options.navPaused and options.navPaused()) or not x or not y then
+            trip.stuckAt = nil
+            return false
+        end
+        if not trip.stuckAt or (x - trip.stuckX) ^ 2 + (y - trip.stuckY) ^ 2 > 9 then
+            trip.stuckX, trip.stuckY, trip.stuckAt = x, y, now
+            return false
+        end
+        if now - trip.stuckAt < 2500 or (trip.stuckCount or 0) >= 5 then return false end
+        trip.stuckCount, trip.stuckAt = (trip.stuckCount or 0) + 1, nil
+        self.status = 'Stuck on the way to the Magic Map. Getting unstuck.'
+        if trip.stuckCount == 1 then
+            mq.cmd('/keypress jump')
+        else
+            mq.cmd('/nav stop')
+            trip.ownsNav = nil
+            hold('back', 600)
+        end
+        return true
+    end
+
     local startTravelWalk
+
+    -- One use of Bazaar and Back can be interrupted or ignored, so try up to three times.
+    local function retryHubTravel(trip, now)
+        trip.hubRetryAt = trip.hubRetryAt or (now + 15000)
+        if now < trip.hubRetryAt or (trip.hubTries or 1) >= 3 then return end
+        local command = trip.hubCommand
+        if not command or command == '' then command = '/alt act 331' end
+        local me = mq.TLO.Me
+        if read(function() return me.Moving() end) == true then return end
+        if (tonumber(read(function() return me.Casting.ID() end)) or 0) > 0 then return end
+        if command:lower():match('^/alt%s+act%a*%s+331$')
+            and read(function() return me.AltAbilityReady('Bazaar and Back')() end) == false then return end
+        if read(function() return me.Sitting() end) == true then mq.cmd('/stand') end
+        trip.hubTries, trip.hubRetryAt = (trip.hubTries or 1) + 1, now + 15000
+        stage(trip, 'bazaar', 45000)
+        self.status = string.format('Traveling to the Bazaar Magic Map (try %d of 3).', trip.hubTries)
+        if options.onBazaarAA then options.onBazaarAA() end
+        mq.cmd(command)
+    end
 
     local function bazaarStairPosition()
         local me = mq.TLO.Me
@@ -119,7 +185,7 @@ function Return.new(mq, options)
         local trip = {
             travel = {arrived = destination.arrived, finish = finish, names = destination.names,
                 rank = destination.rank, route = destination.route},
-            continent = destination.continent, waypoint = destination.names[1],
+            continent = destination.continent, waypoint = destination.names[1], hubCommand = hubCommand,
         }
         self.trip = trip
         if onFoot then
@@ -308,10 +374,10 @@ function Return.new(mq, options)
             return
         end
         if edge.switch then
-            trip.walkEdge, trip.walkOrigin, trip.resumeWalk = edge, zone, nil
+            trip.walkEdge, trip.walkOrigin = edge, zone
             self.status = 'Targeting the entrance orb to ' .. edge[2] .. '.'
             stage(trip, 'entrance', 5000)
-            mq.cmd('/doortarget ' .. edge.switch)
+            mq.cmd('/doortarget ' .. (edge.switchId and ('id ' .. edge.switchId) or edge.switch))
             return
         end
         local navX, navY, navZ, navDist = edge[3], edge[4], edge[5], 2
@@ -328,7 +394,7 @@ function Return.new(mq, options)
             self:cancel('MQ2Nav cannot reach the mapped exit to ' .. edge[2] .. '.')
             return
         end
-        trip.walkEdge, trip.walkOrigin, trip.ownsNav, trip.resumeWalk = edge, zone, true, nil
+        trip.walkEdge, trip.walkOrigin, trip.ownsNav = edge, zone, true
         trip.navGoalX, trip.navGoalY, trip.navGoalZ = navX, navY, navZ
         local startX = read(function() return mq.TLO.Me.X() end)
         local startY = read(function() return mq.TLO.Me.Y() end)
@@ -361,6 +427,7 @@ function Return.new(mq, options)
         trip.nextPoll = now + 250
 
         if dead then
+            releaseHeldKey(trip)
             trip.observedDead = true
             if trip.phase ~= 'respawn' or trip.respawnClicked then return true end
             local wnd = window('RespawnWnd')
@@ -378,6 +445,7 @@ function Return.new(mq, options)
             return true
         end
         if not zone then return true end
+        if trip.heldKey and trip.phase ~= 'navigate' then releaseHeldKey(trip) end
         -- Complete destination arrival immediately even if a hostile zone-in mob aggros on arrival (e.g. Plane of Fear).
         if trip.travel and trip.phase == 'arrive' and zone ~= trip.departureZone and trip.travel.arrived() then
             self.trip = nil
@@ -395,32 +463,7 @@ function Return.new(mq, options)
             return false
         end
 
-        local atReturnedInstance = not trip.travel and (trip.phase == 'expedition' or trip.phase == 'resume') and zone == trip.zone
-        local walking = trip.travel and (trip.phase == 'walk' or trip.phase == 'cross')
-        if not atReturnedInstance and options.inDanger() then
-            if walking then
-                if trip.phase == 'walk' and zone == trip.walkOrigin and not options.navActive()
-                    and not (options.navPaused and options.navPaused()) then
-                    trip.resumeWalk = true
-                    trip.deadline = math.max(trip.deadline, now + 5000)
-                    self.status = 'MQ2Nav interrupted. Holding the epic route until safe.'
-                    return false
-                end
-            elseif trip.travel then
-                return true
-            else
-                if trip.ownsNav then
-                    self:cancel('RatQuest return stopped after combat interrupted navigation.')
-                    return false
-                end
-                return true
-            end
-        elseif trip.resumeWalk and zone == trip.walkOrigin then
-            if options.navActive() or (options.navPaused and options.navPaused()) then return false end
-            startTravelWalk(trip, zone)
-            return self.trip ~= nil
-        end
-
+        -- Travel never pauses for combat: zoning is the fastest way out.
         if trip.phase == 'walkStart' then
             startTravelWalk(trip, zone)
             return self.trip ~= nil
@@ -441,6 +484,8 @@ function Return.new(mq, options)
                 stage(trip, 'door', 20000)
                 mq.cmd('/doortarget IT20015')
                 self.status = 'Locating the Bazaar Magic Map.'
+            else
+                retryHubTravel(trip, now)
             end
             return true
         end
@@ -499,6 +544,7 @@ function Return.new(mq, options)
             end
         elseif trip.phase == 'door' or trip.phase == 'navigate' or trip.phase == 'open' then
             if open(wnd) then
+                releaseHeldKey(trip)
                 if trip.ownsNav and options.navActive() then mq.cmd('/nav stop') end
                 trip.ownsNav = nil
                 stage(trip, 'waypoint', trip.travel and trip.travel.rank and 35000 or 15000)
@@ -524,6 +570,7 @@ function Return.new(mq, options)
                 return true
             end
             if distance and distance <= 18 then
+                releaseHeldKey(trip)
                 if trip.ownsNav and options.navActive() then mq.cmd('/nav stop') end
                 trip.ownsNav = nil
                 if read(function() return mq.TLO.Me.Sitting() end) == true then mq.cmd('/stand') end
@@ -531,6 +578,8 @@ function Return.new(mq, options)
                 trip.doorClicks, trip.nextClick = 1, now + 1500
                 self.status = 'Opening the Magic Map.'
                 mq.cmd('/click left door')
+            elseif trip.phase == 'navigate' and unstickMapWalk(trip, now) then
+                return true
             elseif trip.phase == 'door' or (not options.navActive() and now >= (trip.nextNavRetry or 0)) then
                 if trip.phase == 'door' and options.navActive() then
                     self:cancel('RatQuest return found another navigation route active.')
@@ -651,6 +700,39 @@ function Return.new(mq, options)
                 end
                 startTravelWalk(trip, zone)
                 return self.trip ~= nil
+            elseif trip.phase == 'entrance' and trip.walkEdge.stand then
+                -- Click from a known standing spot instead of walking into the switch.
+                local me, edge = mq.TLO.Me, trip.walkEdge
+                local x, y = tonumber(read(function() return me.X() end)), tonumber(read(function() return me.Y() end))
+                if not x or not y then return true end
+                local paused = options.navPaused and options.navPaused()
+                if (edge.stand[1] - x) ^ 2 + (edge.stand[2] - y) ^ 2 <= 64 then
+                    if trip.ownsNav and options.navActive() then mq.cmd('/nav stop') end
+                    trip.ownsNav = nil
+                    if now < (trip.nextClickAt or 0) then return true end
+                    local name = tostring(read(function() return mq.TLO.DoorTarget.Name() end) or '')
+                    if name:lower() ~= edge.switch:lower() then
+                        mq.cmd('/doortarget id ' .. edge.switchId)
+                        return true
+                    end
+                    if not trip.nextClickAt then stage(trip, 'entrance', 30000) end
+                    trip.nextClickAt = now + 5000
+                    self.status = 'Clicking the entrance to ' .. edge[2] .. '.'
+                    mq.cmd('/click left door')
+                elseif not trip.ownsNav and not options.navActive() and not paused then
+                    trip.ownsNav, trip.nextClickAt = true, nil
+                    self.status = 'Walking to the click spot for ' .. edge[2] .. '.'
+                    stage(trip, 'entrance', 180000)
+                    trip.nextPoll = now + 2000
+                    mq.cmd(string.format('/nav locxyz %.3f %.3f %.3f distance=3',
+                        edge.stand[1], edge.stand[2], edge.stand[3]))
+                elseif trip.ownsNav and not options.navActive() and not paused then
+                    -- Combat can interrupt the walk; try it again before giving up.
+                    trip.standRetries = (trip.standRetries or 0) + 1
+                    if trip.standRetries <= 3 then trip.ownsNav = nil; return true end
+                    self:cancel('MQ2Nav stopped short of the click spot for ' .. edge[2] .. '.')
+                    return false
+                end
             elseif trip.phase == 'entrance' then
                 local door = mq.TLO.DoorTarget
                 local name = tostring(read(function() return door.Name() end) or '')
@@ -669,6 +751,8 @@ function Return.new(mq, options)
                     trip.nextPoll = now + 2000
                     mq.cmd('/nav door distance=12')
                 elseif trip.ownsNav and not options.navActive() and not (options.navPaused and options.navPaused()) then
+                    trip.standRetries = (trip.standRetries or 0) + 1
+                    if trip.standRetries <= 3 then trip.ownsNav = nil; return true end
                     self:cancel('MQ2Nav stopped outside click range of the entrance orb to ' .. trip.walkEdge[2] .. '.')
                     return false
                 end
@@ -692,6 +776,11 @@ function Return.new(mq, options)
                 local gz = trip.navGoalZ or edge[5]
                 local dx, dy, dz = gx - x, gy - y, gz - z
                 if dx * dx + dy * dy > 2025 or math.abs(dz) > 95 then
+                    trip.walkRetries = (trip.walkRetries or 0) + 1
+                    if trip.walkRetries <= 3 then
+                        startTravelWalk(trip, zone)
+                        return self.trip ~= nil
+                    end
                     self:cancel('MQ2Nav stopped before reaching the exit to ' .. edge[2] .. '.')
                     return false
                 end
