@@ -396,6 +396,13 @@ local function stepJob(job)
     end
 
     if job.step == 'install' then
+        -- Keep the replaced copies so local edits are never lost.
+        for _, file in ipairs(job.changes) do
+            if file.old then
+                local saved, reason = writeFile(file.path .. '.bak', file.old)
+                assert(saved, 'Could not back up ' .. file.name .. ': ' .. tostring(reason))
+            end
+        end
         local installed = {}
         for _, file in ipairs(job.changes) do
             local replaced, reason = replaceFile(file.path, file.content)
@@ -415,7 +422,7 @@ local function stepJob(job)
         updater.cleanRevision = job.revision
         updater.updateAvailable = nil
         updater.needsRestart = true
-        return string.format('Updated %s to %s (%d %s). Restart %s to load the update.',
+        return string.format('Updated %s to %s (%d %s). Previous copies are saved as .lua.bak. Restart %s to load the update.',
             app, job.short, #installed, #installed == 1 and 'file' or 'files', app)
     end
 end

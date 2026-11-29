@@ -20,6 +20,7 @@ local localNpcZone, localNpcScanAt, localNpcs = nil, 0, {}
 local routeWindowOpen = false
 local status = 'Choose a destination.'
 local preferMap = false
+local shortestWalk = false
 local settingsOpen = false
 local settingsNotice
 local zoneExpansion, enabledExpansions = {}, {}
@@ -38,6 +39,8 @@ if settingsPath then
         for index, label in ipairs(data.expansions) do
             if saved[label] ~= nil then enabledExpansions[index] = saved[label] end
         end
+        if saved.PreferMagicMap ~= nil then preferMap = saved.PreferMagicMap end
+        if saved.ShortestWalk ~= nil then shortestWalk = saved.ShortestWalk end
     end
 end
 
@@ -45,7 +48,7 @@ local function zoneEnabled(short)
     return enabledExpansions[zoneExpansion[short]] ~= false
 end
 
-local function saveExpansions()
+local function saveSettings()
     if not settingsPath then return end
     local file, err = io.open(settingsPath, 'w')
     if not file then settingsNotice = 'Could not save expansions: ' .. tostring(err); return end
@@ -53,11 +56,59 @@ local function saveExpansions()
     for index, label in ipairs(data.expansions) do
         lines[index] = label .. '=' .. (enabledExpansions[index] and '1' or '0')
     end
+    lines[#lines + 1] = 'PreferMagicMap=' .. (preferMap and '1' or '0')
+    lines[#lines + 1] = 'ShortestWalk=' .. (shortestWalk and '1' or '0')
     local wrote = file:write(table.concat(lines, '\n') .. '\n')
     local closed = file:close()
-    settingsNotice = not (wrote and closed) and 'Could not save expansion settings.' or nil
+    settingsNotice = not (wrote and closed) and 'Could not save GPS settings.' or nil
 end
 local history = {}
+
+local MAX_RECENT = 5
+local placesPath = mq.configDir and (mq.configDir .. '/RatQuestGPS-places.txt')
+local favorites, recents = {}, {}
+if placesPath then
+    local file = io.open(placesPath, 'r')
+    if file then
+        for line in file:lines() do
+            local kind, short = line:match('^(%a+)=([%w_]+)%s*$')
+            if short and names[short] then
+                if kind == 'favorite' then favorites[#favorites + 1] = short
+                elseif kind == 'recent' and #recents < MAX_RECENT then recents[#recents + 1] = short end
+            end
+        end
+        file:close()
+    end
+end
+
+local function savePlaces()
+    if not placesPath then return end
+    local file = io.open(placesPath, 'w')
+    if not file then return end
+    for _, short in ipairs(favorites) do file:write('favorite=' .. short .. '\n') end
+    for _, short in ipairs(recents) do file:write('recent=' .. short .. '\n') end
+    file:close()
+end
+
+local function indexOf(list, value)
+    for index, entry in ipairs(list) do
+        if entry == value then return index end
+    end
+end
+
+local function toggleFavorite(short)
+    local index = indexOf(favorites, short)
+    if index then table.remove(favorites, index) else favorites[#favorites + 1] = short end
+    savePlaces()
+end
+
+local function addRecent(short)
+    local index = indexOf(recents, short)
+    if index then table.remove(recents, index) end
+    table.insert(recents, 1, short)
+    recents[MAX_RECENT + 1] = nil
+    savePlaces()
+end
 
 local function read(fn)
     local ok, value = pcall(fn)
@@ -123,6 +174,33 @@ local function normalize(value)
     return tostring(value or ''):lower():gsub('^the%s+', ''):gsub('[^%w]', '')
 end
 
+-- Accepts a short name, a full name, or a unique part of a full name.
+local function resolveZone(text)
+    if names[text] then return text end
+    local wanted = normalize(text)
+    if wanted == '' then return end
+    local exact, partial = {}, {}
+    for _, entry in ipairs(data.zones) do
+        local full = normalize(entry[2])
+        if full == wanted then exact[#exact + 1] = entry[1]
+        elseif #wanted >= 3 and full:find(wanted, 1, true) then partial[#partial + 1] = entry[1] end
+    end
+    local matches = #exact > 0 and exact or partial
+    local unlocked = {}
+    for _, short in ipairs(matches) do
+        if zoneEnabled(short) then unlocked[#unlocked + 1] = short end
+    end
+    if #unlocked > 0 then matches = unlocked end
+    if #matches == 1 then return matches[1] end
+    if #matches > 1 then
+        local listed = {}
+        for index = 1, math.min(#matches, 6) do
+            listed[index] = name(matches[index]) .. ' (' .. matches[index] .. ')'
+        end
+        return nil, 'Several zones match: ' .. table.concat(listed, ', ') .. (#matches > 6 and ', ...' or '.')
+    end
+end
+
 local function busy()
     return read(function() return mq.TLO.Navigation.Active() end) == true
         or read(function() return mq.TLO.Navigation.Paused() end) == true
@@ -154,8 +232,11 @@ local function finish(message)
     status = message
 end
 
+local STALL_MS, MAX_LEG_MS, PROGRESS_DISTANCE = 45000, 20 * 60000, 25
+
 local function phase(state, message, timeout)
     trip.phase, trip.deadline = state, mq.gettime() + timeout
+    trip.anchor, trip.legStarted = nil, mq.gettime()
     trip.nextPoll = mq.gettime() + 350
     status = message
 end
@@ -217,7 +298,15 @@ local function plan(current)
         end
         trip.path = {direct}
     else
-        trip.path = planner.path(exits, current, trip.goal, trip.blocked, zoneEnabled)
+        if shortestWalk then
+            local me = mq.TLO.Me
+            local x = tonumber(read(function() return me.X() end))
+            local y = tonumber(read(function() return me.Y() end))
+            local z = tonumber(read(function() return me.Z() end))
+            trip.path = planner.shortest(exits, current, trip.goal, trip.blocked, zoneEnabled, x and y and z and {x, y, z})
+        else
+            trip.path = planner.path(exits, current, trip.goal, trip.blocked, zoneEnabled)
+        end
         local preferHub = trip.path and #trip.path > 1 and (preferMap or current == 'bazaar') and not transportBlocked()
         if (not trip.path or preferHub) and beginMap(current) then return end
     end
@@ -325,6 +414,21 @@ local function scanMap(wnd)
     trip.mapDepartureCheck = mq.gettime() + 12000
 end
 
+-- While walking, the deadline follows movement: it expires after STALL_MS
+-- without progress, or MAX_LEG_MS in total. Without a position the fixed
+-- phase timeout still applies.
+local function watchProgress(now)
+    if trip.phase ~= 'walk' and not trip.localNpc then return end
+    local x = tonumber(read(function() return mq.TLO.Me.X() end))
+    local y = tonumber(read(function() return mq.TLO.Me.Y() end))
+    if not x or not y then return end
+    local anchor = trip.anchor
+    if not anchor or (x - anchor[1])^2 + (y - anchor[2])^2 >= PROGRESS_DISTANCE^2 or transportBlocked() then
+        trip.anchor = {x, y}
+        trip.deadline = math.min(now + STALL_MS, trip.legStarted + MAX_LEG_MS)
+    end
+end
+
 local function pulse()
     local current = zone()
     if not trip then return end
@@ -365,6 +469,7 @@ local function pulse()
             mq.cmd('/nav pause')
             if trip.pausedAt then
                 trip.deadline = trip.deadline + now - trip.pausedAt
+                trip.legStarted = trip.legStarted + now - trip.pausedAt
                 trip.pausedAt = nil
             else
                 trip.pausedAt = now
@@ -374,6 +479,7 @@ local function pulse()
     if trip.pausedAt then return end
     if now < trip.nextPoll then return end
     trip.nextPoll = now + 350
+    watchProgress(now)
     if trip.localNpc then
         local label = trip.localNpc.label
         local spawn = localNpcSpawn(trip.localNpc)
@@ -497,6 +603,7 @@ local function activate(goal, directExit)
     if busy() then status = 'Stop the current MQ2Nav route before starting GPS.'; return end
     history = {name(current)}
     trip = {goal = goal, blocked = {}, lastZone = current, directExit = directExit}
+    addRecent(goal)
     routeWindowOpen = true
     phase('plan', 'Calculating route to ' .. name(goal), 10000)
 end
@@ -872,6 +979,29 @@ local function drawDestinationRow(id, nameText, distance, active, enabled)
     return clicked
 end
 
+local function drawSavedRow(prefix, short, current)
+    local enabled = zoneEnabled(short)
+    local label = name(short) .. (short == current and ' (here)' or not enabled and ' (disabled)' or '')
+    if drawDestinationRow(prefix .. short, label, nil, selected == short, enabled) and enabled then
+        selected = short
+    end
+end
+
+local function drawSavedPlaces(current)
+    if type(selected) == 'string' then
+        local saved = indexOf(favorites, selected)
+        if ImGui.Button((saved and 'Remove favorite: ' or 'Add favorite: ') .. name(selected) .. '###gpsFavorite') then
+            toggleFavorite(selected)
+        end
+    end
+    if #favorites > 0 and ImGui.CollapsingHeader('Favorites') then
+        for _, short in ipairs(favorites) do drawSavedRow('##favorite_', short, current) end
+    end
+    if #recents > 0 and ImGui.CollapsingHeader('Recent destinations') then
+        for _, short in ipairs(recents) do drawSavedRow('##recent_', short, current) end
+    end
+end
+
 local function drawLocalTargets(current)
     local hasLocalNpcs = #localNpcs > 0 and localNpcZone == localZoneKey(current)
     if current ~= 'bazaar' and not hasLocalNpcs then return end
@@ -967,6 +1097,7 @@ local function draw()
             drawControls()
             ImGui.Spacing()
             drawSearch()
+            drawSavedPlaces(current)
             ImGui.Spacing()
             drawLocalTargets(current)
             drawConnections(current)
@@ -985,7 +1116,10 @@ local function draw()
         settingsOpen, showSettings = ImGui.Begin('GPS Settings###RatQuestGPSSettings', settingsOpen)
         if showSettings then
             if updater then updater.draw(mq, ImGui, 'GPS') end
-            preferMap = ImGui.Checkbox('Prefer Bazaar Magic Map for multi-zone routes', preferMap)
+            local mapChoice = ImGui.Checkbox('Prefer Bazaar Magic Map for multi-zone routes', preferMap)
+            if mapChoice ~= preferMap then preferMap = mapChoice; saveSettings() end
+            local walkChoice = ImGui.Checkbox('Prefer shortest estimated walk (experimental)', shortestWalk)
+            if walkChoice ~= shortestWalk then shortestWalk = walkChoice; saveSettings() end
             if #history > 1 and ImGui.CollapsingHeader('Visited zones') then
                 if ImGui.BeginChild('##gpsHistory', 0, 100, true) then
                     for _, stop in ipairs(history) do ImGui.TextUnformatted(stop) end
@@ -1001,7 +1135,7 @@ local function draw()
                         enabledExpansions[index] = value
                         if type(selected) == 'string' and not zoneEnabled(selected) then selected = nil end
                         if trip then request = false end
-                        saveExpansions()
+                        saveSettings()
                     end
                 end
                 if settingsNotice then ImGui.TextWrapped(settingsNotice) end
@@ -1023,8 +1157,14 @@ mq.bind('/gps', function(args)
     elseif (args == 'check' or args == 'update check') and updater and updater.trigger then
         updater.trigger(true)
         status = 'Checking GitHub for GPS updates...'
-    elseif names[args] then selected, request = args, args
-    else status = 'Choose a destination or use /gps <zone short name|update|stop>.' end
+    else
+        local short, problem = resolveZone(args)
+        if short then selected, request = short, short
+        else
+            status = problem or 'Choose a destination or use /gps <zone name|update|stop>.'
+            if args ~= '' then mq.cmd('/echo [GPS] ' .. status) end
+        end
+    end
 end)
 mq.imgui.init('RatQuestGPS', draw)
 while running do

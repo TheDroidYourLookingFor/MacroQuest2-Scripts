@@ -302,6 +302,8 @@ local config = {
     beepOnMe                       = false,
     beepOnPet                      = false,
     flashOnAlert                   = false,
+    sessionLogEnabled              = true,
+    beepOnUnexpectedStop           = false,
     uiTheme                        = 'BLACK',
     uiOpacity                      = 96,
     uiLockWindow                   = false,
@@ -752,9 +754,43 @@ local function eventColor(level)
     return '\aw'
 end
 
+function droidBotSessionLogPath()
+    if state.configProfilePath then return (state.configProfilePath:gsub('%.lua$', '')) .. '_session.log' end
+    return (mq.configDir or '.') .. '/droidbot_session.log'
+end
+
+-- Append-only log for reviewing unattended runs. Logging must never stop the bot.
+function droidBotLog(level, text, allowRepeat)
+    if config.sessionLogEnabled == false then return end
+    pcall(function()
+        if not allowRepeat then
+            local now = mq.gettime()
+            local key = level .. '|' .. text
+            if not state.sessionLogSeen or (state.sessionLogSeenCount or 0) > 200 then
+                state.sessionLogSeen, state.sessionLogSeenCount = {}, 0
+            end
+            local last = state.sessionLogSeen[key]
+            if last and now - last < 60000 then return end
+            if not last then state.sessionLogSeenCount = state.sessionLogSeenCount + 1 end
+            state.sessionLogSeen[key] = now
+        end
+        local path = droidBotSessionLogPath()
+        local file = io.open(path, 'a')
+        if not file then return end
+        file:write(os.date('%Y-%m-%d %H:%M:%S'), ' [', level, '] ', (text:gsub('[\r\n]+', '\n    ')), '\n')
+        local size = file:seek('end')
+        file:close()
+        if size and size > 2 * 1024 * 1024 then
+            os.remove(path .. '.old')
+            os.rename(path, path .. '.old')
+        end
+    end)
+end
+
 local function echoStatus(level, fmt, ...)
     local text = formatMessage(fmt, ...)
     recordEvent(level, text)
+    if level == 'warn' or level == 'error' or level == 'success' then droidBotLog(level, text) end
     mq.cmdf('/echo %s%s\ax %s', eventColor(level), APP_ECHO_PREFIX, text)
 end
 
@@ -1979,6 +2015,19 @@ local function alertMessage(message, beep)
     if config.flashOnAlert then mq.cmd('/flash') end
 end
 
+function droidBotSessionSummary()
+    local m = metrics()
+    local uptime = os.time() - (tonumber(m.startedAt) or os.time())
+    return string.format('session %s, %d confirmed kills', formatDuration(uptime), tonumber(m.killsDetected) or 0)
+end
+
+-- Call when automation stops or pauses without the user asking for it.
+function droidBotNotifyStop(reason)
+    echoStatus('warn', 'Unexpected stop: %s (%s)', reason, droidBotSessionSummary())
+    if config.beepOnUnexpectedStop then mq.cmd('/beep') end
+    if config.flashOnAlert then mq.cmd('/flash') end
+end
+
 -- ============================================================
 -- XP / AA PROGRESS METRICS
 -- ============================================================
@@ -3014,6 +3063,7 @@ function pauseUnattendedHunt(reason)
     state.huntRouteProbe = nil
     state.huntUnattendedHold = reason
     echoStatus('warn', '%s', reason)
+    if droidBotNotifyStop then droidBotNotifyStop(reason) end
 end
 
 function checkHuntUnattendedGuard(now)
@@ -8158,6 +8208,7 @@ function recordConfirmedHuntKill(targetId)
     local current = state.huntLastTargetId == targetId
     local pending = state.pendingHuntKills and state.pendingHuntKills[targetId]
     if not current and not pending then return false end
+    state.huntKillLogName = current and state.huntLastTargetName or nil
     if pending then state.pendingHuntKills[targetId] = nil end
     if current then
         state.huntLastTargetId = 0
@@ -8175,6 +8226,10 @@ function recordConfirmedHuntKill(targetId)
     state.huntUnattendedProgressAt = state.huntLastKillTime
     state.lastAlert.hunt_find = nil
     bumpMetric('killsDetected')
+    if droidBotLog then
+        local killed = current and state.huntKillLogName or pending and pending.name
+        droidBotLog('kill', string.format('%s (spawn %s)', tostring(killed or 'target'), tostring(targetId)), true)
+    end
     if config.huntAdvLootEnabled and not config.huntUseNmsLoot then
         state.huntKillsSinceLoot = (state.huntKillsSinceLoot or 0) + 1
     end
@@ -13895,7 +13950,7 @@ function drawEpicPreflight(step, farm, class)
         if charmPool then
             local hasCharm = false
             for _, sp in ipairs(charmPool) do
-                if isSpellMemorized(sp) then hasCharm = true; break end
+                if isMemorized(sp) then hasCharm = true; break end
             end
             if not hasCharm then
                 warnings[#warnings + 1] = 'Spells: memorize a charm spell (' .. tostring(charmPool[1]) .. ') before charm turn-ins.'
@@ -14222,6 +14277,12 @@ function drawSettingsTab()
         state.scriptUpdater.draw(mq, ImGui, 'DroidBot')
     end
 
+    if collapsible('Session Log & Stop Alerts') then
+        config.sessionLogEnabled = track(ImGui.Checkbox('Write session log##sessionlog', config.sessionLogEnabled), config.sessionLogEnabled)
+        config.beepOnUnexpectedStop = track(ImGui.Checkbox('Beep when automation stops unexpectedly##stopbeep', config.beepOnUnexpectedStop), config.beepOnUnexpectedStop)
+        wrappedText(droidBotSessionLogPath())
+    end
+
     if collapsible('Movement Engine') then
         drawMovementModeCombo('Movement engine##settingsmovementengine')
         wrappedTextColored(0.65, 0.65, 0.65, 1.0,
@@ -14280,7 +14341,7 @@ function drawSettingsTab()
         if ImGui.Button('Save Preset') and canSavePreset then
             local ok, msg = saveConfigPreset(state.presetSaveName)
             echoStatus(ok and 'success' or 'warn', '%s', msg)
-            if ok then state.selectedPresetName = sanitizeConfigToken(state.presetSaveName) end
+            if ok then state.selectedPresetName = trim(state.presetSaveName) end
         end
         if not canSavePreset then ImGui.EndDisabled() end
 
@@ -16755,6 +16816,7 @@ function refreshMythicHunt()
     local zoneKey = currentZoneKey()
     if zoneKey and zoneKey ~= hunt.zoneKey then
         stopHealthWatchMode('Mythic Hunt stopped after leaving the crawl zone.')
+        if droidBotNotifyStop then droidBotNotifyStop('left the Mythic Crawl zone') end
         return false
     end
 
@@ -17256,6 +17318,7 @@ function resetZoneLocalState(zoneKey, reloaded)
     state.epicArrivalZone = nil
     if changed and not epicArrival and config.huntEnabled and (config.huntStopOnZoneChange or state.mythicHunt) then
         stopHealthWatchMode('Hunt stopped after changing zone or instance.')
+        if droidBotNotifyStop then droidBotNotifyStop('zone or instance changed') end
     elseif config.huntEnabled then
         mq.cmd('/attack off')
         state.huntStatus = changed and 'Reacquiring targets after zone or instance change.' or 'Reacquiring targets after zoning.'
@@ -17602,6 +17665,8 @@ function checkDroidBotDeathHold()
         local mythicTitle = state.mythicHunt and state.mythicHunt.title
         local checkpoint = state.huntLastKillPosition
         local epicFarm = state.epicFarmActive
+        local wasAutomating = config.huntEnabled or config.droidAssistEnabled or config.bagVendorEnabled
+        if droidBotLog then droidBotLog('death', 'Character died.', true) end
         stopHealthWatchMode(returning and 'DroidBot paused after death. Checking RatQuest return.'
             or 'DroidBot paused after death. Start a mode again after recovering.')
         local returnStarted = returning and returning:begin(state.activeZoneKey or currentZoneKey(), mythicTitle, checkpoint, epicFarm)
@@ -17612,6 +17677,9 @@ function checkDroidBotDeathHold()
             state.mythicSiegeQueue.paused = true
             state.mythicSiegeQueue.currentKey = nil
             state.mythicSiegeQueue.status = 'Queue paused after death (Expedition return unavailable).'
+        end
+        if wasAutomating and droidBotNotifyStop then
+            droidBotNotifyStop(returnStarted and 'death; attempting RatQuest return' or 'death')
         end
         clearActionQueue()
         resetHuntCombatMonitor()
@@ -17633,198 +17701,227 @@ if mq.luaDir then
     local chunk = loadfile(mq.luaDir .. '/DroidBot/update.lua')
     state.scriptUpdater = chunk and chunk()
 end
-while state.running do
-    if state.scriptUpdater then state.scriptUpdater.pulse(mq, 'DroidBot') end
-    local profilePath = droidBotProfilePath()
-    if profilePath and not state.configLoaded and not mq.TLO.Me.Zoning() then
-        state.configProfilePath = profilePath
-        loadConfig()
-        loadRatQuestReturn()
-        state.configLoaded = true
-        state.dirty = false
-    end
-    mq.doevents('DroidDeathNotice')
-    mq.doevents('DroidDeathNoticeShort')
-    mq.doevents('DroidCrawlStatus')
-    mq.doevents('DroidCrawlTaskUpdated')
-    mq.doevents('DroidMythicCleared')
-    mq.doevents('DroidMythicTrialCleared')
-    mq.doevents('DroidMythicSiegeCleared')
-    if state.mythicRepeat and (state.mythicRepeat.phase == 'echo' or state.mythicRepeat.phase == 'enter') then
-        mq.doevents('DroidMythicOffer')
-    end
-    if state.mythicLaunch and (state.mythicLaunch.phase == 'echo' or state.mythicLaunch.phase == 'start') then
-        mq.doevents('DroidMythicSiegeOffer')
-    end
-    local holdingDeath = checkDroidBotDeathHold()
-    if mq.TLO.Me.Zoning() then
-        if DROID_RATQUEST_RETURN then DROID_RATQUEST_RETURN:zoning() end
-        state.zoneReloadPending = true
-        pollBagVendorTravel(true, false)
-        state.pendingPetSummons = nil
-        releaseHuntStick()
-        local route = state.pendingNavRoute
-        if route then finishNavigation(route, false, 'Navigation cancelled by zoning.') end
-        mq.delay(DROID_RATQUEST_RETURN and DROID_RATQUEST_RETURN.trip and 100 or 1000)
-    elseif holdingDeath then
-        if DROID_RATQUEST_RETURN then DROID_RATQUEST_RETURN:pulse(true) end
-        mq.delay(250)
-    elseif isDroidBotFeigning() then
-        if not pollHuntFeignRecovery() and not state.feignHold then
-            state.feignHold = true
-            stopHealthWatchMode('DroidBot paused after feign death. Stand up and start a mode when ready.', true)
-            clearActionQueue()
-            config.bagVendorEnabled = false
+-- A runtime error must still reach the cleanup below.
+local loopOk, loopError = xpcall(function()
+    while state.running do
+        if state.scriptUpdater then state.scriptUpdater.pulse(mq, 'DroidBot') end
+        local profilePath = droidBotProfilePath()
+        if profilePath and not state.configLoaded and not mq.TLO.Me.Zoning() then
+            state.configProfilePath = profilePath
+            loadConfig()
+            loadRatQuestReturn()
+            state.configLoaded = true
+            state.dirty = false
         end
-        mq.delay(100)
-    elseif not profilePath then
-        state.zoneReloadPending = true
-        pollBagVendorTravel(false, false)
-        mq.delay(500)
-    elseif state.configProfilePath and profilePath:lower() ~= state.configProfilePath:lower() then
-        state.profileChanged = true
-        state.running = false
-        echoStatus('warn', 'Character or server changed. Restart DroidBot to load the new profile.')
-    elseif DROID_RATQUEST_RETURN and DROID_RATQUEST_RETURN:pulse(false, currentZoneKey()) then
-        if next(huntAggroIds()) ~= nil then
-            local hp = tonumber(mq.TLO.Me.PctHPs()) or 0
-            checkSelfHealItems(hp)
-            checkMe(hp)
-            maintainHealAutoAttack(true)
-            processActions()
+        mq.doevents('DroidDeathNotice')
+        mq.doevents('DroidDeathNoticeShort')
+        mq.doevents('DroidCrawlStatus')
+        mq.doevents('DroidCrawlTaskUpdated')
+        mq.doevents('DroidMythicCleared')
+        mq.doevents('DroidMythicTrialCleared')
+        mq.doevents('DroidMythicSiegeCleared')
+        -- These two events match every chat line. Discard them when idle so the
+        -- pending queue cannot grow for the whole session.
+        if state.mythicRepeat and (state.mythicRepeat.phase == 'echo' or state.mythicRepeat.phase == 'enter') then
+            mq.doevents('DroidMythicOffer')
+        elseif mq.flushevents then
+            mq.flushevents('DroidMythicOffer')
         end
-        mq.delay(100)
-    elseif state.configLoaded and tryHuntEmergencyFeign() then
-        -- The next loop observes feign and runs the normal Hunt pause.
-    else
-        local now = mq.gettime()
-        local zoneKey = currentZoneKey()
-        if zoneKey then
-            if resetZoneLocalState(zoneKey, state.zoneReloadPending) then
+        if state.mythicLaunch and (state.mythicLaunch.phase == 'echo' or state.mythicLaunch.phase == 'start') then
+            mq.doevents('DroidMythicSiegeOffer')
+        elseif mq.flushevents then
+            mq.flushevents('DroidMythicSiegeOffer')
+        end
+        local holdingDeath = checkDroidBotDeathHold()
+        if mq.TLO.Me.Zoning() then
+            if DROID_RATQUEST_RETURN then DROID_RATQUEST_RETURN:zoning() end
+            state.zoneReloadPending = true
+            pollBagVendorTravel(true, false)
+            state.pendingPetSummons = nil
+            releaseHuntStick()
+            local route = state.pendingNavRoute
+            if route then finishNavigation(route, false, 'Navigation cancelled by zoning.') end
+            mq.delay(DROID_RATQUEST_RETURN and DROID_RATQUEST_RETURN.trip and 100 or 1000)
+        elseif holdingDeath then
+            if DROID_RATQUEST_RETURN then DROID_RATQUEST_RETURN:pulse(true) end
+            mq.delay(250)
+        elseif isDroidBotFeigning() then
+            if not pollHuntFeignRecovery() and not state.feignHold then
+                state.feignHold = true
+                local wasAutomating = config.huntEnabled or config.droidAssistEnabled or config.bagVendorEnabled
+                stopHealthWatchMode('DroidBot paused after feign death. Stand up and start a mode when ready.', true)
+                if wasAutomating then droidBotNotifyStop('paused after feign death') end
+                clearActionQueue()
+                config.bagVendorEnabled = false
+            end
+            mq.delay(100)
+        elseif not profilePath then
+            state.zoneReloadPending = true
+            pollBagVendorTravel(false, false)
+            mq.delay(500)
+        elseif state.configProfilePath and profilePath:lower() ~= state.configProfilePath:lower() then
+            state.profileChanged = true
+            state.running = false
+            echoStatus('warn', 'Character or server changed. Restart DroidBot to load the new profile.')
+            if config.huntEnabled or config.droidAssistEnabled then droidBotNotifyStop('character or server changed') end
+        elseif DROID_RATQUEST_RETURN and DROID_RATQUEST_RETURN:pulse(false, currentZoneKey()) then
+            if next(huntAggroIds()) ~= nil then
+                local hp = tonumber(mq.TLO.Me.PctHPs()) or 0
+                checkSelfHealItems(hp)
+                checkMe(hp)
+                maintainHealAutoAttack(true)
+                processActions()
+            end
+            mq.delay(100)
+        elseif state.configLoaded and tryHuntEmergencyFeign() then
+            -- The next loop observes feign and runs the normal Hunt pause.
+        else
+            local now = mq.gettime()
+            local zoneKey = currentZoneKey()
+            if zoneKey then
+                if resetZoneLocalState(zoneKey, state.zoneReloadPending) then
+                    state.lastScan = now - config.checkIntervalMs
+                end
+                state.zoneReloadPending = false
+            end
+            state.feignHold = false
+            if state.huntFeignRecovery then
+                state.huntFeignRecovery = nil
+                state.lastAlert.hunt_find = nil
                 state.lastScan = now - config.checkIntervalMs
             end
-            state.zoneReloadPending = false
-        end
-        state.feignHold = false
-        if state.huntFeignRecovery then
-            state.huntFeignRecovery = nil
-            state.lastAlert.hunt_find = nil
-            state.lastScan = now - config.checkIntervalMs
-        end
-        handleHuntEnabledSideEffects()
-        syncMQ2MeleeForHunt()
-        updateProgressMetrics(false)
-        if now - (state.lastSelfHealScan or 0) >= 100 then
-            state.lastSelfHealScan = now
-            local hp = tonumber(mq.TLO.Me.PctHPs()) or 0
-            huntHealthRecoveryPending(hp)
-            checkSelfHealItems(hp)
-            checkMe(hp)
-        end
-        local petBuffDue = config.petFeaturesEnabled and config.autoPetBuff and (now - state.lastPetBuffScan) >= config.petBuffScanIntervalMs
-        local playerBuffDue = config.autoPlayerBuff and (now - state.lastPlayerBuffScan) >= config.playerBuffScanIntervalMs
-        if (petBuffDue or playerBuffDue) and not healIsPending() and not isCasting() and routineBuffsAllowed() then
-            if petBuffDue then
-                state.lastPetBuffScan = now
-                checkPetBuffs()
+            handleHuntEnabledSideEffects()
+            syncMQ2MeleeForHunt()
+            updateProgressMetrics(false)
+            if now - (state.lastSelfHealScan or 0) >= 100 then
+                state.lastSelfHealScan = now
+                local hp = tonumber(mq.TLO.Me.PctHPs()) or 0
+                huntHealthRecoveryPending(hp)
+                checkSelfHealItems(hp)
+                checkMe(hp)
             end
-            if playerBuffDue then
-                state.lastPlayerBuffScan = now
-                checkPlayerBuffs()
-            end
-        end
-        if (now - state.lastScan) >= config.checkIntervalMs then
-            state.lastScan = now
-            if config.petFeaturesEnabled then
-                checkPendingPetSummons(now)
-                for i, name in ipairs(config.petNames) do
-                    if hasSpell(name) then checkPet(name, i) end
+            local petBuffDue = config.petFeaturesEnabled and config.autoPetBuff and (now - state.lastPetBuffScan) >= config.petBuffScanIntervalMs
+            local playerBuffDue = config.autoPlayerBuff and (now - state.lastPlayerBuffScan) >= config.playerBuffScanIntervalMs
+            if (petBuffDue or playerBuffDue) and not healIsPending() and not isCasting() and routineBuffsAllowed() then
+                if petBuffDue then
+                    state.lastPetBuffScan = now
+                    checkPetBuffs()
                 end
-                checkPetDistances()
-                checkPetAssist()
+                if playerBuffDue then
+                    state.lastPlayerBuffScan = now
+                    checkPlayerBuffs()
+                end
             end
-            if not healIsPending() then
-                checkHunting()
-                checkDroidAssist()
-                checkBagVendor()
-                checkCorpseCleanup()
+            if (now - state.lastScan) >= config.checkIntervalMs then
+                state.lastScan = now
+                if config.petFeaturesEnabled then
+                    checkPendingPetSummons(now)
+                    for i, name in ipairs(config.petNames) do
+                        if hasSpell(name) then checkPet(name, i) end
+                    end
+                    checkPetDistances()
+                    checkPetAssist()
+                end
+                if not healIsPending() then
+                    checkHunting()
+                    checkDroidAssist()
+                    checkBagVendor()
+                    checkCorpseCleanup()
+                end
             end
-        end
 
-        -- Independent melee heartbeat: if hunting has a live target and the
-        -- client is not casting, keep /attack on asserted even when no damage entry is
-        -- usable or the action queue is busy.
-        local route = state.pendingNavRoute
-        if config.huntEnabled and (route or healIsPending()) then pauseHuntCombatProgress(now) end
-        if route then
-            if not config.ratQuestCastWhileMoving and healIsPending() then
-                finishNavigation(route, false, 'Navigation cancelled: heal queued.')
-            else
-                local arrived, reason = pollNavigation(route)
-                if arrived ~= nil then finishNavigation(route, arrived, reason) end
+            -- Independent melee heartbeat: if hunting has a live target and the
+            -- client is not casting, keep /attack on asserted even when no damage entry is
+            -- usable or the action queue is busy.
+            local route = state.pendingNavRoute
+            if config.huntEnabled and (route or healIsPending()) then pauseHuntCombatProgress(now) end
+            if route then
+                if not config.ratQuestCastWhileMoving and healIsPending() then
+                    finishNavigation(route, false, 'Navigation cancelled: heal queued.')
+                else
+                    local arrived, reason = pollNavigation(route)
+                    if arrived ~= nil then finishNavigation(route, arrived, reason) end
+                end
             end
-        end
-        -- Keep health-critical actions ahead of optional positioning and casts.
-        local healing = healIsPending()
-        if healing then
-            maintainHealAutoAttack(true)
-            if not config.ratQuestCastWhileMoving then
-                releaseHuntStick()
-                releaseDroidAssistFollow()
-                releaseDroidAssistStick()
-            end
-        else
-            pulseHuntMelee('Combat pulse')
-            if isCasting() or (not config.huntEnabled and not config.droidAssistEnabled) then
+            -- Keep health-critical actions ahead of optional positioning and casts.
+            local healing = healIsPending()
+            if healing then
                 maintainHealAutoAttack(true)
-            end
-        end
-        processActions()
-        pulseDroidBotEpicFarm()
-        pulseRatQuestMythicRepeat()
-        pulseMythicCrawlQueue()
-        pulseMythicSiegeLaunch()
-        pulseMythicSiegeReturn()
-        pulseMythicSiegeQueue()
-        pulseMythicOvernightPipeline()
-        if DROID_WAYSTONES then
-            mq.doevents('DroidWaystoneHint')
-            if state.stopWaystoneTour then
-                state.stopWaystoneTour = nil
-                local ownsRoute = DROID_WAYSTONES.ringRoute
-                DROID_WAYSTONES:stopTour('Tour stopped.')
-                if ownsRoute and state.pendingNavRoute then state.pendingNavRoute.cancelRequested = true end
+                if not config.ratQuestCastWhileMoving then
+                    releaseHuntStick()
+                    releaseDroidAssistFollow()
+                    releaseDroidAssistStick()
+                end
             else
-                DROID_WAYSTONES:pulse()
+                pulseHuntMelee('Combat pulse')
+                if isCasting() or (not config.huntEnabled and not config.droidAssistEnabled) then
+                    maintainHealAutoAttack(true)
+                end
             end
-        end
-        if state.running and not mq.TLO.Me.Zoning() then
-            pollBagVendorTravel(false, not isCasting() and not healIsPending())
-        end
-        now = mq.gettime()
-        if state.openGUI and not state.minimized then refreshClickyItems(false) end
+            processActions()
+            pulseDroidBotEpicFarm()
+            pulseRatQuestMythicRepeat()
+            pulseMythicCrawlQueue()
+            pulseMythicSiegeLaunch()
+            pulseMythicSiegeReturn()
+            pulseMythicSiegeQueue()
+            pulseMythicOvernightPipeline()
+            if DROID_WAYSTONES then
+                mq.doevents('DroidWaystoneHint')
+                if state.stopWaystoneTour then
+                    state.stopWaystoneTour = nil
+                    local ownsRoute = DROID_WAYSTONES.ringRoute
+                    DROID_WAYSTONES:stopTour('Tour stopped.')
+                    if ownsRoute and state.pendingNavRoute then state.pendingNavRoute.cancelRequested = true end
+                else
+                    DROID_WAYSTONES:pulse()
+                end
+            end
+            if state.running and not mq.TLO.Me.Zoning() then
+                pollBagVendorTravel(false, not isCasting() and not healIsPending())
+            end
+            now = mq.gettime()
+            if state.openGUI and not state.minimized then refreshClickyItems(false) end
 
-        if state.dirty and (now - state.lastDirtyTime) >= state.saveDebounceMs then
-            state.dirty = not saveConfig()
-            if state.dirty then state.lastDirtyTime = now + 4500 end
-        end
+            if state.dirty and (now - state.lastDirtyTime) >= state.saveDebounceMs then
+                state.dirty = not saveConfig()
+                if state.dirty then state.lastDirtyTime = now + 4500 end
+            end
 
-        mq.delay(50)
+            mq.delay(50)
+        end
     end
-end
+end, debug.traceback)
 
 -- Release controls owned by the active mode before restoring plugin state.
-clearActionQueue()
-if state.huntOffMeshUnstick then stopHuntOffMeshUnstick() end
-if not state.profileChanged then
-    releaseHuntStick()
-    if state.navInProgress then stopNavigation() end
-    if config.droidAssistEnabled then
-        droidAssistStopMovement(false)
-    elseif config.huntEnabled then
-        mq.cmd('/attack off')
-    end
-    if state.mq2MeleeSuspended and not isDroidBotFeigning() then resumeMQ2Melee() end
+-- Each step is isolated so one failure cannot skip the others.
+local function cleanupStep(label, fn)
+    local ok, err = pcall(fn)
+    if not ok then droidBotLog('error', 'Cleanup failed (' .. label .. '): ' .. tostring(err), true) end
 end
-if state.dirty then saveConfig() end
+if not loopOk then
+    droidBotLog('error', 'Main loop crashed: ' .. tostring(loopError), true)
+    mq.cmdf('/echo \ar%s\ax Crashed. Releasing controls. Details: %s', APP_ECHO_PREFIX, droidBotSessionLogPath())
+    print(tostring(loopError))
+end
+cleanupStep('action queue', clearActionQueue)
+cleanupStep('off-mesh movement', function() if state.huntOffMeshUnstick then stopHuntOffMeshUnstick() end end)
+if not state.profileChanged then
+    cleanupStep('stick', releaseHuntStick)
+    cleanupStep('navigation', function() if state.navInProgress then stopNavigation() end end)
+    cleanupStep('attack', function()
+        if config.droidAssistEnabled then
+            droidAssistStopMovement(false)
+        elseif config.huntEnabled then
+            mq.cmd('/attack off')
+        end
+    end)
+    cleanupStep('MQ2Melee', function()
+        if state.mq2MeleeSuspended and not isDroidBotFeigning() then resumeMQ2Melee() end
+    end)
+end
+cleanupStep('config', function() if state.dirty then saveConfig() end end)
+if not loopOk then cleanupStep('alert', function() droidBotNotifyStop('script error') end) end
+droidBotLog('stop', 'DroidBot ended: ' .. droidBotSessionSummary(), true)
 echoStatus('success', 'Stopped.')
+if not loopOk then error(loopError, 0) end -- let MacroQuest report the crash too

@@ -23,6 +23,66 @@ function GPS.path(exits, start, goal, blocked, enabled)
     return route
 end
 
+local CROSSING_COST, UNKNOWN_WALK = 3000, 4000
+
+local function span(x, y, z, edge)
+    return math.sqrt((edge[3] - x)^2 + (edge[4] - y)^2 + (edge[5] - z)^2)
+end
+
+-- Least estimated walking distance. A leg is measured in a straight line from
+-- the arrival point (the exit leading back) to the next exit. origin is the
+-- player position {x, y, z} in the start zone, when known.
+function GPS.shortest(exits, start, goal, blocked, enabled, origin)
+    if start == goal then return {} end
+    local cost, previous, done, open = {}, {}, {}, {}
+    local function usable(edge)
+        return not blocked[edge] and (not enabled or enabled(edge[2]))
+    end
+    local function offer(edge, total, parent)
+        if cost[edge] and cost[edge] <= total then return end
+        if not cost[edge] then open[#open + 1] = edge end
+        cost[edge], previous[edge] = total, parent
+    end
+    for _, edge in ipairs(exits[start] or {}) do
+        if edge[2] ~= start and usable(edge) then
+            local walk = origin and span(origin[1], origin[2], origin[3], edge) or UNKNOWN_WALK
+            offer(edge, walk + CROSSING_COST)
+        end
+    end
+    while #open > 0 do
+        local best = 1
+        for index = 2, #open do
+            if cost[open[index]] < cost[open[best]] then best = index end
+        end
+        local edge = table.remove(open, best)
+        done[edge] = true
+        if edge[2] == goal then
+            local route = {}
+            while edge do
+                table.insert(route, 1, edge)
+                edge = previous[edge]
+            end
+            return route
+        end
+        -- Never pass through the same zone twice.
+        local visited, walked = {[start] = true}, edge
+        while walked do
+            visited[walked[2]] = true
+            walked = previous[walked]
+        end
+        local arrival
+        for _, back in ipairs(exits[edge[2]] or {}) do
+            if back[2] == edge[1] then arrival = back; break end
+        end
+        for _, following in ipairs(exits[edge[2]] or {}) do
+            if not done[following] and not visited[following[2]] and usable(following) then
+                local walk = arrival and span(arrival[3], arrival[4], arrival[5], following) or UNKNOWN_WALK
+                offer(following, cost[edge] + walk + CROSSING_COST, edge)
+            end
+        end
+    end
+end
+
 function GPS.hopsTo(exits, goal, blocked, enabled)
     local incoming = {}
     for _, outgoing in pairs(exits) do

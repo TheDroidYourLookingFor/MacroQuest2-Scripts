@@ -404,3 +404,77 @@ local function require(name) return name == 'mq' and mock or {} end
     assert((loadstring or load)(fixture .. source .. tests, '@GPS Echo navigation checks'))()
 end
 print('GPS Echo navigation and Magic Map fallback checks passed.')
+
+-- Distance routing prefers the shorter walk even with more zone lines.
+do
+    local graph = {
+        a = {{'a', 'big', 0, 0, 0}, {'a', 'b', 10, 0, 0}},
+        big = {{'big', 'a', 0, 0, 0}, {'big', 'goal', 9000, 0, 0}},
+        b = {{'b', 'a', 0, 0, 0}, {'b', 'c', 50, 0, 0}},
+        c = {{'c', 'b', 0, 0, 0}, {'c', 'goal', 50, 0, 0}},
+    }
+    assert(#planner.path(graph, 'a', 'goal', {}) == 2)
+    local walked = planner.shortest(graph, 'a', 'goal', {}, nil, {0, 0, 0})
+    assert(#walked == 3 and walked[3][1] == 'c')
+    assert(#planner.shortest(graph, 'a', 'goal', {[walked[2]] = true}) == 2)
+    assert(not planner.shortest(graph, 'a', 'nowhere', {}))
+end
+
+-- Long zone names, stall detection, saved settings, favorites and recents.
+do
+    local file = assert(io.open('GPS/init.lua', 'r'))
+    local source = file:read('*a'):gsub('\r', '')
+    file:close()
+    source = source:sub(1, assert(source:find("mq.bind('/gps'", 1, true)) - 1)
+    local dir = os.tmpname()
+    os.remove(dir)
+    local fixture = [[
+local clock, px = 0, 0
+local mock = {
+    luaDir = '.', configDir = CONFIG, gettime = function() return clock end, cmd = function() end,
+    TLO = {Me = {X = function() return px end, Y = function() return 0 end,
+        Combat = function() return false end, XTargetSlots = function() return 0 end,
+        Casting = {ID = function() return 0 end}}},
+}
+local function require(name) return name == 'mq' and mock or {} end
+]]
+    local tests = [[
+assert(resolveZone('ecommons') == 'ecommons')
+assert(resolveZone('East Commonlands') == 'ecommons')
+assert(resolveZone('greater fay') == 'gfaydark')
+local short, problem = resolveZone('karana')
+assert(not short and problem:find('Several zones match', 1, true))
+assert(not resolveZone('zzzz') and not resolveZone(''))
+
+trip = {}
+phase('walk', 'x', 180000)
+for step = 1, 20 do
+    clock, px = step * 30000, step * 30
+    watchProgress(clock)
+    assert(trip.deadline > clock, 'moving character must not time out')
+end
+local stalledAt = clock
+clock = clock + 46000
+watchProgress(clock)
+assert(trip.deadline == stalledAt + 45000 and clock >= trip.deadline)
+clock, px = 20 * 60000, px + 100
+watchProgress(clock)
+assert(trip.deadline == 20 * 60000, 'hard cap applies')
+
+preferMap, shortestWalk = true, false
+saveSettings()
+toggleFavorite('ecommons')
+for _, zoneName in ipairs({'commons', 'befallen', 'gfaydark', 'lfaydark', 'mistmoore', 'befallen'}) do addRecent(zoneName) end
+assert(#recents == 5 and recents[1] == 'befallen' and favorites[1] == 'ecommons')
+]]
+    local reload = "assert(preferMap == true and shortestWalk == false and favorites[1] == 'ecommons' and #recents == 5 and recents[1] == 'befallen')"
+    local windows = package.config:sub(1, 1) == '\\'
+    os.execute('mkdir "' .. (windows and dir:gsub('/', '\\') or dir) .. '"')
+    local header = 'local CONFIG = ' .. string.format('%q', dir) .. '\n'
+    assert((loadstring or load)(header .. fixture .. source .. tests, '@GPS new feature checks'))()
+    assert((loadstring or load)(header .. fixture .. source .. reload, '@GPS reload checks'))()
+    os.remove(dir .. '/RatQuestGPS-expansions.txt')
+    os.remove(dir .. '/RatQuestGPS-places.txt')
+    os.remove(dir)
+    print('GPS routing, stall, settings and favorites checks passed.')
+end
