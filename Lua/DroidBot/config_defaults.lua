@@ -147,7 +147,6 @@ return {
     huntSitDuringHPRecovery        = false,
     ratQuestReturn                 = {},
     ratQuestRepeatMythic           = true,
-    ratQuestAutoContinue           = true,
     mythicTrackerOpen              = false,
     ratQuestTrialSelected          = {},
     ratQuestTrialStartKey          = '',

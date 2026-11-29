@@ -58,7 +58,7 @@ function isDroidBotFeigning()
 end
 
 APP_NAME = 'Droid Bot'
-APP_VERSION = '0.6.18'
+APP_VERSION = '0.6.23'
 APP_TITLE = APP_NAME .. ' v' .. APP_VERSION
 APP_ECHO_PREFIX = '[' .. APP_NAME .. ']'
 
@@ -4735,7 +4735,7 @@ function stopNavigation()
     if cmd ~= '' and (navigationActive() or (state.navInProgress and navigationPaused())) then mq.cmd(cmd) end
 end
 
--- Dragon Necropolis grates (usually pairs) can stop movement without being opened.
+-- Dragon Necropolis grates and big doors can stop movement without being opened.
 -- When we are trying to move but are not getting anywhere, click the closed one.
 function openStuckGrate()
     local now = mq.gettime()
@@ -4752,22 +4752,34 @@ function openStuckGrate()
         return
     end
     if now - stuck.since < 1200 then return end
-    local nearest = tonumber(safeCall(function() return mq.TLO.Switch('nearest').ID() end, nil))
-    if not nearest then return end
-    -- The other half of a pair has the next or previous number.
-    for _, id in ipairs({nearest, nearest - 1, nearest + 1}) do
-        if safeCall(function()
+    local candidates = {}
+    local function consider(id, isStuckDoor, reach)
+        safeCall(function()
             local door = mq.TLO.Switch(id)
-            return tostring(door.Name()):upper() == 'CRATEG' and door.Open() == false
-                and (tonumber(door.Distance3D()) or math.huge) <= 25
-        end, false) then
-            mq.cmd('/doortarget id ' .. id)
-            mq.cmd('/click left door')
-            -- Give it time to swing; clicking again would close it.
-            state.grateCheckAt = now + 2500
-            return
+            local distance = tonumber(door.Distance3D())
+            if isStuckDoor(tostring(door.Name()):upper()) and door.Open() == false
+                and distance and distance <= reach then
+                candidates[#candidates + 1] = {id = id, distance = distance}
+            end
+        end)
+    end
+    -- Big doors: each half is measured from its far edge, so allow more room.
+    for _, id in ipairs({1, 2, 3, 4, 5, 15, 16, 18, 60, 61, 63}) do
+        consider(id, function(label) return label:find('^DNDOOR2') ~= nil end, 50)
+    end
+    local nearest = tonumber(safeCall(function() return mq.TLO.Switch('nearest').ID() end, nil))
+    if nearest then
+        -- The other half of a grate pair has the next or previous number.
+        for _, id in ipairs({nearest, nearest - 1, nearest + 1}) do
+            consider(id, function(label) return label == 'CRATEG' end, 25)
         end
     end
+    table.sort(candidates, function(a, b) return a.distance < b.distance end)
+    if not candidates[1] then return end
+    mq.cmd('/doortarget id ' .. candidates[1].id)
+    mq.cmd('/click left door')
+    -- Give it time to swing; clicking again would close it.
+    state.grateCheckAt = now + 2500
 end
 
 function rememberLockedDoorBlock()
@@ -10194,7 +10206,54 @@ function discardQueuedHuntActions()
     compactActionQueue(true)
 end
 
+-- Bazaar and Back cannot be used under attack. When combat is off, turn Hunt on
+-- with new pulls paused until everything on XTarget is dead.
+function bazaarNeedsCombatClear()
+    if safeCall(function() return mq.TLO.Zone.ShortName() end, '') == 'bazaar' then return false end
+    if state.bazaarDefense then return true end
+    if next(huntAggroIds()) == nil then return false end
+    if config.huntEnabled or isDroidBotFeigning() then return true end
+    if config.droidAssistEnabled then
+        config.droidAssistEnabled = false
+        droidAssistStopMovement(false)
+    end
+    state.bazaarDefense = {started = mq.gettime()}
+    state.huntPullsPaused = true
+    config.huntEnabled = true
+    state.huntStartZoneId = tonumber(safeCall(function() return mq.TLO.Zone.ID() end, nil))
+    state.huntStatus = 'Killing attackers before Bazaar and Back.'
+    resetHuntCombatMonitor()
+    echoStatus('info', '%s', state.huntStatus)
+    return true
+end
+
+function pulseBazaarDefense()
+    local defense = state.bazaarDefense
+    if not defense then return false end
+    if not config.huntEnabled then state.bazaarDefense = nil return false end
+    local now = mq.gettime()
+    if next(huntAggroIds()) then defense.clearSince = nil return true end
+    defense.clearSince = defense.clearSince or now
+    if now - defense.clearSince < 1500 then return true end
+    state.bazaarDefense = nil
+    config.huntEnabled, state.huntPullsPaused = false, false
+    mq.cmd('/attack off')
+    releaseHuntStick()
+    discardQueuedHuntActions()
+    if state.pendingNavRoute then finishNavigation(state.pendingNavRoute, false, 'Navigation cancelled: attackers cleared.') end
+    resetHuntCombatMonitor()
+    state.huntLastTargetId, state.huntDefenderId = 0, nil
+    state.huntStatus = 'Stopped.'
+    -- Time spent fighting does not count against the waiting Mythic step.
+    for _, key in ipairs({'mythicRepeat', 'mythicSiegeReturn', 'mythicLaunch'}) do
+        local step = state[key]
+        if step and step.deadline then step.deadline = step.deadline + now - defense.started end
+    end
+    return false
+end
+
 function stopHealthWatchMode(message, suppressAutoSit)
+    state.bazaarDefense = nil
     if state.huntOffMeshUnstick then stopHuntOffMeshUnstick() end
     state.huntOffMeshCandidate, state.huntOffMeshAttempts = nil, 0
     state.huntStandoffPoints = nil
@@ -14390,7 +14449,7 @@ end
 -- The running hunt's progress, or else the first Mythic task, re-read at a slow pace.
 function mythicTrackerCrawl()
     local hunt = state.mythicHunt
-    if hunt then return hunt.progress, hunt end
+    if hunt then return mythicHuntDisplayProgress(hunt), hunt end
     local now = mq.gettime()
     if not state.mythicTrackerReadAt or now - state.mythicTrackerReadAt >= 1500 then
         state.mythicTrackerReadAt, state.mythicTrackerPreview = now, nil
@@ -14528,7 +14587,8 @@ function drawMythicActivityPanel(busy, kind)
         view.nextRead = mq.gettime() + 1500
         view.preview, view.error = readMythicCrawl(view.preview.title, kind)
     end
-    local crawl = hunt and hunt.progress or view.preview
+    local crawl = view.preview
+    if hunt then crawl = mythicHuntDisplayProgress(hunt) end
     if not crawl then
         local empty = view.choices and #view.choices > 0 and ('Choose a ' .. label .. ' to view its objectives.')
             or ('No active Mythic ' .. label .. ' is visible.')
@@ -15038,6 +15098,18 @@ function captureRatQuestCrawlStatus(line)
     if state.mythicHunt and state.mythicHunt.title:lower() == title then state.mythicHunt.nextRead = 0 end
 end
 
+-- Counts shown in the UI come straight from the task. The hunt's own copy only
+-- refreshes when the hunt loop gets a turn, so it can be several kills old.
+function mythicHuntDisplayProgress(hunt)
+    local now = mq.gettime()
+    if now >= (hunt.displayAt or 0) then
+        hunt.displayAt = now + 500
+        local crawl = readMythicCrawl(hunt.title)
+        if crawl and #crawl.objectives > 0 and not crawl.incompleteRead then hunt.display = crawl end
+    end
+    return hunt.display or hunt.progress
+end
+
 function readMythicCrawl(titleFilter, kindFilter, launchedSiegeProfile)
     titleFilter = trim(titleFilter or ''):lower()
     local result
@@ -15054,6 +15126,9 @@ function readMythicCrawl(titleFilter, kindFilter, launchedSiegeProfile)
             if live and (live.zone ~= currentZoneKey() or live.title ~= title:lower()) then live = nil end
             result.liveCounts = live or nil
             local seenFoes = false
+            local listed = kind == 'crawl' and DROIDBOT_MYTHIC_CRAWLS_BY_TITLE and DROIDBOT_MYTHIC_CRAWLS_BY_TITLE[title:lower()]
+            local foeGoal = (live and live.foeGoal) or (listed and listed.foes)
+            local raw = {}
             for index = 1, 64 do
                 local instruction = trim(safeCall(function() return task.Objective(index).Instruction() end, '') or '')
                 if instruction ~= '' then
@@ -15061,21 +15136,29 @@ function readMythicCrawl(titleFilter, kindFilter, launchedSiegeProfile)
                     local progress = trim(tostring(status or '')):lower()
                     local current, required = progress:match('^(%d+)%s*/%s*(%d+)')
                     if not current then current, required = progress:match('^(%d+)%s+of%s+(%d+)') end
+                    raw[#raw + 1] = string.format('%d "%s" = %s', index, instruction, progress)
+                    local finished = progress == 'done' or progress == 'complete' or progress == 'completed'
+                        or progress == 'finished'
                     local lower = instruction:lower()
                     local quotaKind = droidBotMythicQuotaKind(lower)
+                    -- The task updates after every kill (chat totals lag). Recognize its kill
+                    -- counter by size when the server words it some other way.
+                    if foeGoal and not quotaKind and not droidBotIsMythicFoeQuota(lower)
+                        and tonumber(required or safeCall(function() return task.Objective(index).RequiredCount() end, nil)) == foeGoal then
+                        instruction, lower = 'Foes slain', 'foes slain'
+                    end
                     local killLabel = kind == 'trial' and result.profile and (result.profile.killLabel or ''):lower()
                     local prep = killLabel and killLabel ~= '' and lower:find(killLabel:gsub('s$', ''), 1, true)
                         and tonumber(required) == result.profile.foesRequired
-                    if live and droidBotIsMythicFoeQuota(lower) then
-                        seenFoes = true
+                    if droidBotIsMythicFoeQuota(lower) then seenFoes = true end
+                    if live and not finished and droidBotIsMythicFoeQuota(lower) then
                         current, required = math.max(tonumber(current) or 0, live.foes), live.foeGoal
                         status = string.format('%d/%d', current, required)
-                    elseif live and live.namedGoal and quotaKind == 'named' then
+                    elseif live and not finished and live.namedGoal and quotaKind == 'named' then
                         current, required = math.max(tonumber(current) or 0, live.named), live.namedGoal
                         status = string.format('%d/%d', current, required)
                     end
-                    local done = progress == 'done' or progress == 'complete' or progress == 'completed'
-                        or progress == 'finished' or (current ~= nil and tonumber(current) >= tonumber(required))
+                    local done = finished or (current ~= nil and tonumber(current) >= tonumber(required))
                     local names
                     if quotaKind then
                         quotaStatus[quotaKind], quotaIndex[quotaKind] = done, index
@@ -15094,6 +15177,15 @@ function readMythicCrawl(titleFilter, kindFilter, launchedSiegeProfile)
                         done = done, count = tonumber(current), required = tonumber(required),
                         missing = not current and progress == '', quotaKind = quotaKind,
                     }
+                end
+            end
+            local rawKey = kind == 'crawl' and title:lower()
+            if rawKey and #raw > 0 then
+                local text = table.concat(raw, '; ')
+                state.mythicObjectivesLogged = state.mythicObjectivesLogged or {}
+                if state.mythicObjectivesLogged[rawKey] ~= text then
+                    state.mythicObjectivesLogged[rawKey] = text
+                    if droidBotLog then droidBotLog('info', title .. ' task objectives: ' .. text) end
                 end
             end
             if live and not seenFoes then
@@ -15564,6 +15656,7 @@ function pulseMythicIdleBazaarWait()
         or next(huntAggroIds()) ~= nil or isCasting() or healIsPending()
         or (navigationActive and navigationActive()) or (navigationPaused and navigationPaused())
         or state.pendingNavRoute then
+        if next(huntAggroIds()) ~= nil and bazaarNeedsCombatClear then bazaarNeedsCombatClear() end
         return 'combat'
     end
     if (epicWindowOpen and epicWindowOpen('LootWnd')) or (epicCursorId and epicCursorId() > 0) then
@@ -16503,9 +16596,6 @@ function drawMythicCrawlQueue(busy)
     ImGui.Text('Start a Crawl')
     config.ratQuestRepeatMythic = track(ImGui.Checkbox('Keep hunting and repeat crawls after lockout', config.ratQuestRepeatMythic),
         config.ratQuestRepeatMythic)
-    local autoContinue = config.ratQuestAutoContinue ~= false
-    config.ratQuestAutoContinue = track(ImGui.Checkbox('Auto-click CONTINUE on the finish screen', autoContinue), autoContinue)
-    if autoContinue and not config.ratQuestAutoContinue and DROID_FINISH_SCREEN then DROID_FINISH_SCREEN.pending = nil end
     local keys = {}
     for _, entry in ipairs(DROIDBOT_MYTHIC_CRAWLS) do keys[#keys + 1] = entry.title end
     local function detailsFor(key)
@@ -16940,6 +17030,7 @@ function pulseMythicSiegeReturn()
         return
     end
     if mq.TLO.Me.Combat() or next(huntAggroIds()) then
+        if next(huntAggroIds()) then bazaarNeedsCombatClear() end
         trip.status = 'Waiting for combat to end before leaving the expedition.'
         return
     end
@@ -17177,15 +17268,8 @@ function healthwatchCommand(...)
         state.eventLog = {}
         state.eventLogLastDrawEntry = nil
         echoStatus('success', 'Console cleared.')
-    elseif cmd == 'finishclick' then
-        if DROID_FINISH_SCREEN then
-            DROID_FINISH_SCREEN:arm()
-            echoStatus('info', 'Pressing CONTINUE in a few seconds.')
-        else
-            echoStatus('warn', 'The Mythic finish screen helper is only available on RatQuest.')
-        end
     elseif cmd == 'help' then
-        echoStatus('info', 'Commands: /droidbot [gui|mini|full|mode|movement|hunt|mythic|bags|assist|bots|form|camp|clearcamp|combat|preset|status|update|consoleclear|finishclick] (/healthwatch also works).')
+        echoStatus('info', 'Commands: /droidbot [gui|mini|full|mode|movement|hunt|mythic|bags|assist|bots|form|camp|clearcamp|combat|preset|status|update|consoleclear] (/healthwatch also works).')
     else
         echoStatus('warn', 'Unknown /droidbot option: %s. Use /droidbot help.', cmd)
     end
@@ -17475,13 +17559,6 @@ DROID_EPIC_CLASSES = {
 function loadRatQuestReturn()
     local server = safeCall(function() return mq.TLO.EverQuest.Server() end, '')
     if trim(tostring(server)):lower() ~= 'ratquest' then return end
-    local finishOK, finishScreen = loadDroidBotModule('finish_screen')
-    if finishOK and type(finishScreen) == 'table' and type(finishScreen.new) == 'function' then
-        DROID_FINISH_SCREEN = finishScreen.new(mq, {
-            busy = function() return isCasting() or next(huntAggroIds()) ~= nil end,
-            message = function(kind, text) echoStatus(kind, '%s', text) end,
-        })
-    end
     local ringsOK, rings = loadDroidBotModule('ratquest_waystones')
     if ringsOK and type(rings) == 'table' and type(rings.new) == 'function' then
         DROID_WAYSTONES = rings.new(mq, {
@@ -17557,6 +17634,7 @@ function loadRatQuestReturn()
                 and not isDroidBotFeigning() and not isCasting()
                 and not navigationActive() and next(huntAggroIds()) == nil
         end,
+        clearAttackers = bazaarNeedsCombatClear,
         inDanger = function()
             return isDroidBotFeigning() or isCasting() or next(huntAggroIds()) ~= nil
         end,
@@ -17639,10 +17717,6 @@ mq.event('DroidMythicTrialCleared', 'Mythic Trial: #1# is cleared!', function(li
 end)
 mq.event('DroidMythicSiegeCleared', 'Mythic Siege: #1# is cleared!', function(line, zone)
     markDroidMythicCleared(line, zone, 'siege')
-end)
--- No leading wildcard, so another player quoting this line cannot trigger a click.
-mq.event('DroidMythicReward', 'Your Mythic reward, #*# has been placed in your inventory#*#', function()
-    if config.ratQuestAutoContinue ~= false and DROID_FINISH_SCREEN then DROID_FINISH_SCREEN:arm() end
 end)
 mq.event('DroidMythicSiegeOffer', '#*#', captureDroidMythicSiegeLinks, {keepLinks = true})
 mq.event('DroidMythicOffer', '#*#', function(line)
@@ -17763,8 +17837,6 @@ local loopOk, loopError = xpcall(function()
         mq.doevents('DroidMythicCleared')
         mq.doevents('DroidMythicTrialCleared')
         mq.doevents('DroidMythicSiegeCleared')
-        mq.doevents('DroidMythicReward')
-        if DROID_FINISH_SCREEN then DROID_FINISH_SCREEN:pulse() end
         -- These two events match every chat line. Discard them when idle so the
         -- pending queue cannot grow for the whole session.
         if state.mythicRepeat and (state.mythicRepeat.phase == 'echo' or state.mythicRepeat.phase == 'enter') then
@@ -17901,13 +17973,16 @@ local loopOk, loopError = xpcall(function()
                 end
             end
             processActions()
-            pulseDroidBotEpicFarm()
-            pulseRatQuestMythicRepeat()
-            pulseMythicCrawlQueue()
-            pulseMythicSiegeLaunch()
-            pulseMythicSiegeReturn()
-            pulseMythicSiegeQueue()
-            pulseMythicOvernightPipeline()
+            -- While clearing attackers, Hunt is on only to fight; Mythic steps must wait.
+            if not pulseBazaarDefense() then
+                pulseDroidBotEpicFarm()
+                pulseRatQuestMythicRepeat()
+                pulseMythicCrawlQueue()
+                pulseMythicSiegeLaunch()
+                pulseMythicSiegeReturn()
+                pulseMythicSiegeQueue()
+                pulseMythicOvernightPipeline()
+            end
             if DROID_WAYSTONES then
                 mq.doevents('DroidWaystoneHint')
                 if state.stopWaystoneTour then

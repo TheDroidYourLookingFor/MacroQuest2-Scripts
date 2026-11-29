@@ -177,6 +177,9 @@ function Return.new(mq, options)
         if not onFoot and not mapOpen and not atBazaar and hubCommand == '' then
             return false, 'Set your RatQuest Bazaar travel command in the Epic Farm Travel tab.'
         end
+        if not onFoot and not mapOpen and not atBazaar and options.clearAttackers and options.clearAttackers() then
+            return false, 'Killing attackers before Bazaar and Back.', true
+        end
         if not onFoot and not mapOpen and not atBazaar and beforeHubTravel then
             local wait = beforeHubTravel()
             if wait then return false, wait, true end
@@ -425,6 +428,15 @@ function Return.new(mq, options)
             return false
         end
         local now = mq.gettime()
+        -- Bazaar and Back fails under attack: hand control back so they can be killed first.
+        if not dead and (trip.phase == 'bazaar' or trip.phase == 'expeditionHub')
+            and read(function() return mq.TLO.Zone.ShortName() end) ~= 'bazaar'
+            and options.clearAttackers and options.clearAttackers() then
+            stage(trip, trip.phase, 45000)
+            trip.resendHub = trip.phase == 'bazaar' or nil
+            self.status = 'Killing attackers before Bazaar and Back.'
+            return false
+        end
         if now >= trip.deadline then
             self:cancel('RatQuest return timed out. Last step: ' .. self.status)
             return false
@@ -489,6 +501,11 @@ function Return.new(mq, options)
                 mq.cmd('/doortarget IT20015')
                 self.status = 'Locating the Bazaar Magic Map.'
             else
+                if trip.resendHub then
+                    -- The interrupted use does not count against the three tries.
+                    trip.resendHub, trip.hubRetryAt = nil, now
+                    trip.hubTries = (trip.hubTries or 1) - 1
+                end
                 retryHubTravel(trip, now)
             end
             return true
