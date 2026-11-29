@@ -58,7 +58,7 @@ function isDroidBotFeigning()
 end
 
 APP_NAME = 'Droid Bot'
-APP_VERSION = '0.6.23'
+APP_VERSION = '0.6.24'
 APP_TITLE = APP_NAME .. ' v' .. APP_VERSION
 APP_ECHO_PREFIX = '[' .. APP_NAME .. ']'
 
@@ -14496,12 +14496,19 @@ function drawMythicTracker()
     local vars, colors = applyHealthWatchTheme()
     ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, 7, 6)
     ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, 5, 4)
-    local flags = ImGuiWindowFlags.NoCollapse
+    -- No scrollbar: one appearing and disappearing rewraps the countdown every frame.
+    local flags = ImGuiWindowFlags.NoCollapse + ImGuiWindowFlags.NoScrollbar
     if config.uiLockWindow then flags = flags + ImGuiWindowFlags.NoMove + ImGuiWindowFlags.NoResize end
     local open, show = ImGui.Begin('Mythic Quest###DroidBotMythicMini', true, flags)
     if show then
         local crawl, hunt = mythicTrackerCrawl()
-        if not crawl then
+        local queue = state.mythicCrawlQueue
+        local waiting
+        if hunt then waiting = hunt.farmingLockout
+        else waiting = state.mythicRepeat or (queue and not queue.paused) or (crawl and crawl.complete) end
+        if waiting then
+            wrappedTextColor({0.77, 0.66, 1.0, 1.0}, 'Waiting for the next Crawl')
+        elseif not crawl then
             wrappedTextColor(UI.muted, 'No active Mythic quest.')
         else
             local activity = crawl.kind or 'crawl'
@@ -14515,7 +14522,11 @@ function drawMythicTracker()
         end
         local returning, cycle = state.mythicSiegeReturn, state.mythicRepeat
         local note = (returning and returning.status) or (cycle and cycle.status)
-            or (hunt and (hunt.repeatStatus or hunt.pullHoldReason))
+        if not note and hunt then
+            note = hunt.repeatStatus or (not waiting and hunt.pullHoldReason or nil)
+        elseif not note and waiting and queue then
+            note = queue.status
+        end
         if note then wrappedTextColor(UI.accent, note) end
     end
     ImGui.End()
@@ -16933,7 +16944,8 @@ function refreshMythicHunt()
         end
     end
     if hunt.finishReason then
-        hunt.pullHoldReason, hunt.repeatStatus = hunt.finishReason, nil
+        hunt.pullHoldReason = hunt.finishReason
+        if not hunt.farmingLockout then hunt.repeatStatus = nil end
         local base, instance = tostring(hunt.zoneKey):match('^(%d+):(%d+)$')
         local rotation = state.mythicCrawlQueue and state.mythicCrawlQueue.current == hunt.title and state.mythicCrawlQueue
         if hunt.kind == 'crawl' and hunt.confirmedComplete and DROID_RATQUEST_RETURN and (rotation or (config.ratQuestRepeatMythic and not hunt.suppressRepeat))
