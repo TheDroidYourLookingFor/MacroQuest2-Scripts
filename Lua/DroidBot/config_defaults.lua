@@ -148,6 +148,7 @@ return {
     ratQuestReturn                 = {},
     ratQuestRepeatMythic           = true,
     ratQuestAutoContinue           = true,
+    mythicTrackerOpen              = false,
     ratQuestTrialSelected          = {},
     ratQuestTrialStartKey          = '',
     ratQuestSiegeSelected          = {},

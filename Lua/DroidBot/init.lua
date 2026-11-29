@@ -58,7 +58,7 @@ function isDroidBotFeigning()
 end
 
 APP_NAME = 'Droid Bot'
-APP_VERSION = '0.6.14'
+APP_VERSION = '0.6.16'
 APP_TITLE = APP_NAME .. ' v' .. APP_VERSION
 APP_ECHO_PREFIX = '[' .. APP_NAME .. ']'
 
@@ -14346,6 +14346,89 @@ function drawMythicCrawlCard(crawl, hunting)
     end
 end
 
+function setMythicTrackerOpen(open)
+    config.mythicTrackerOpen = open == true
+    markConfigDirty()
+end
+
+-- The running hunt's progress, or else the first Mythic task, re-read at a slow pace.
+function mythicTrackerCrawl()
+    local hunt = state.mythicHunt
+    if hunt then return hunt.progress, hunt end
+    local now = mq.gettime()
+    if not state.mythicTrackerReadAt or now - state.mythicTrackerReadAt >= 1500 then
+        state.mythicTrackerReadAt, state.mythicTrackerPreview = now, nil
+        local title = listMythicCrawlTitles()[1]
+        if title then state.mythicTrackerPreview = readMythicCrawl(title, mythicTaskKind(title)) end
+    end
+    return state.mythicTrackerPreview
+end
+
+-- One slim bar per objective: name on the left and count on the right, like the mini target bar.
+function drawMythicTrackerBar(name, value, pct, done)
+    local height = ImGui.GetFontSize() + 4
+    local avail = ImGui.GetContentRegionAvail()
+    local x, y = ImGui.GetCursorScreenPos()
+    local draw = ImGui.GetWindowDrawList()
+    local function color(c, shade)
+        return ImGui.GetColorU32(ImVec4(c[1] * shade, c[2] * shade, c[3] * shade, 1))
+    end
+    local function fit(text, maxWidth)
+        if ImGui.CalcTextSize(text) <= maxWidth then return text end
+        while text ~= '' and ImGui.CalcTextSize(text .. '...') > maxWidth do text = text:sub(1, -2) end
+        return text .. '...'
+    end
+    draw:AddRectFilled(ImVec2(x, y), ImVec2(x + avail, y + height), color(UI.barTrack, 1), 3)
+    if pct and pct > 0 then
+        draw:AddRectFilled(ImVec2(x, y), ImVec2(x + avail * math.min(pct, 1), y + height),
+            color(done and UI.good or {0.77, 0.66, 1.0}, 0.42), 3)
+    end
+    local shown = fit(value, avail * 0.5)
+    local valueWidth = ImGui.CalcTextSize(shown)
+    local textColor = color(done and UI.muted or {0.98, 0.98, 0.98}, 1)
+    draw:AddText(ImVec2(x + 5, y + 2), textColor, fit(name, math.max(1, avail - valueWidth - 16)))
+    draw:AddText(ImVec2(x + avail - valueWidth - 5, y + 2), textColor, shown)
+    ImGui.Dummy(avail, height)
+    if ImGui.IsItemHovered() then ImGui.SetTooltip(name .. ': ' .. value) end
+end
+
+-- A stand-alone quest window that works beside either the full or the mini window.
+function drawMythicTracker()
+    if not config.mythicTrackerOpen then return end
+    local font = ImGui.GetFontSize()
+    -- Starts at mini-window size; drag an edge or the corner to resize.
+    ImGui.SetNextWindowSize(math.max(180, font * 14), font * 11, ImGuiCond.FirstUseEver)
+    local vars, colors = applyHealthWatchTheme()
+    ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, 7, 6)
+    ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, 5, 4)
+    local flags = ImGuiWindowFlags.NoCollapse
+    if config.uiLockWindow then flags = flags + ImGuiWindowFlags.NoMove + ImGuiWindowFlags.NoResize end
+    local open, show = ImGui.Begin('Mythic Quest###DroidBotMythicMini', true, flags)
+    if show then
+        local crawl, hunt = mythicTrackerCrawl()
+        if not crawl then
+            wrappedTextColor(UI.muted, 'No active Mythic quest.')
+        else
+            local activity = crawl.kind or 'crawl'
+            wrappedTextColor({0.77, 0.66, 1.0, 1.0}, crawl.title:match('^[^:]+:%s*(.+)$') or crawl.title)
+            local objectives = activity == 'crawl' and mythicCrawlSummary(crawl) or crawl.objectives
+            for _, objective in ipairs(objectives) do
+                local label, pct = mythicObjectiveDisplay(objective.status)
+                drawMythicTrackerBar(objective.instruction, pct == 1 and 'Done' or label, pct, pct == 1)
+            end
+            if crawl.complete then wrappedTextColor(UI.good, activity:gsub('^%l', string.upper) .. ' complete.') end
+        end
+        local returning, cycle = state.mythicSiegeReturn, state.mythicRepeat
+        local note = (returning and returning.status) or (cycle and cycle.status)
+            or (hunt and (hunt.repeatStatus or hunt.pullHoldReason))
+        if note then wrappedTextColor(UI.accent, note) end
+    end
+    ImGui.End()
+    ImGui.PopStyleVar(vars + 2)
+    ImGui.PopStyleColor(colors)
+    if open == false then setMythicTrackerOpen(false) end
+end
+
 function beginMythicSiegeReturn(zoneKey, kind)
     if state.mythicSiegeReturn then return false end
     zoneKey = tostring(zoneKey or currentZoneKey() or '')
@@ -14442,6 +14525,9 @@ end
 function drawMythicHuntPanel(busy)
     drawDroidBotSection('mythic_section', {
         {label = 'Status', draw = function()
+            if ImGui.Button(config.mythicTrackerOpen and 'Close mini tracker' or 'Open mini tracker') then
+                setMythicTrackerOpen(not config.mythicTrackerOpen)
+            end
             local active = state.mythicHunt
             local launch, returning = state.mythicLaunch, state.mythicSiegeReturn
             local kind = active and active.kind or (launch and launch.kind) or (returning and (returning.kind or 'siege'))
@@ -14692,6 +14778,7 @@ function drawHealthWatchTabs(spells, busy)
 end
 
 function drawGui()
+    drawMythicTracker()
     if state.minimized or not state.openGUI then
         drawMiniGui()
         return
@@ -16964,7 +17051,9 @@ function healthwatchCommand(...)
         end
     elseif cmd == 'mythic' then
         local sub = trim(args[2] or ''):lower()
-        if sub == 'hunt' then
+        if sub == 'tracker' then
+            setMythicTrackerOpen(not config.mythicTrackerOpen)
+        elseif sub == 'hunt' then
             startMythicHunt(table.concat(args, ' ', 3))
         elseif sub == 'overnight' then
             local action = trim(args[3] or ''):lower()
