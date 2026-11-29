@@ -58,7 +58,7 @@ function isDroidBotFeigning()
 end
 
 APP_NAME = 'Droid Bot'
-APP_VERSION = '0.6.11'
+APP_VERSION = '0.6.12'
 APP_TITLE = APP_NAME .. ' v' .. APP_VERSION
 APP_ECHO_PREFIX = '[' .. APP_NAME .. ']'
 
@@ -8815,6 +8815,15 @@ function getCachedBags(force)
     return state.uiCachedBags
 end
 
+-- The summary draws every frame; target checks are too costly to repeat that often.
+function getCachedDashboardTarget()
+    local now = mq.gettime()
+    if not state.dashboardTargetAt or now - state.dashboardTargetAt >= 200 then
+        state.dashboardTarget, state.dashboardTargetAt = getDashboardTarget(), now
+    end
+    return state.dashboardTarget
+end
+
 function getDashboardTarget()
     if config.huntEnabled then
         local huntTarget = getCurrentHuntTarget()
@@ -9022,6 +9031,7 @@ function damageManualBusy(busy, targetId)
 end
 
 function drawDamageSpellsTab(spells, busy)
+    refreshClickyItems(false)
     local target = config.huntEnabled and getCurrentHuntTarget() or getOffensiveActionTarget()
     local castBusy = damageManualBusy(busy, target and target.id)
 
@@ -11682,7 +11692,7 @@ function drawTopSummary()
     drawDroidBotDashboard(mq.TLO.Me.CleanName() or mq.TLO.Me.Name() or 'You',
         displayMode, displayColor,
         {{'HP', hp, UI.vitalHp}, {'End', endurance, UI.vitalEnd}, {'Mana', mana, UI.vitalMana}},
-        getDashboardTarget(),
+        getCachedDashboardTarget(),
         string.format('%s uptime   |   %d pets   |   %d queued', formatDuration(uptime), #getCachedLivePets(), actionQueueCount()))
 
     local width = ImGui.GetContentRegionAvail()
@@ -17608,6 +17618,8 @@ local loopOk, loopError = xpcall(function()
             state.configLoaded = true
             state.dirty = false
         end
+        -- Cast messages are otherwise read only during attack casts and would queue up.
+        pumpHuntCastEvents()
         mq.doevents('DroidDeathNotice')
         mq.doevents('DroidDeathNoticeShort')
         mq.doevents('DroidCrawlStatus')
@@ -17775,7 +17787,6 @@ local loopOk, loopError = xpcall(function()
                 pollBagVendorTravel(false, not isCasting() and not healIsPending())
             end
             now = mq.gettime()
-            if state.openGUI and not state.minimized then refreshClickyItems(false) end
 
             if state.dirty and (now - state.lastDirtyTime) >= state.saveDebounceMs then
                 state.dirty = not saveConfig()
