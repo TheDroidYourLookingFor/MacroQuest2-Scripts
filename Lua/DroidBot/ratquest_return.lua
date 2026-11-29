@@ -6,6 +6,18 @@ local function read(fn)
     return nil
 end
 
+
+-- MQ2Waystones exposes the Magic Map's "RRGGBB enabled" row state.
+-- Missing or unreadable data leaves the normal travel-button check in charge.
+local function waypointLocked(mq, index)
+    local state = read(function() return mq.TLO.WaystoneRow(tostring(index))() end)
+    local r, g, b, enabled = tostring(state or ''):match('^(%x%x)(%x%x)(%x%x) ([01])$')
+    if not r then return false end
+    if enabled == '0' then return true end
+    r, g, b = tonumber(r, 16), tonumber(g, 16), tonumber(b, 16)
+    local high, low = math.max(r, g, b), math.min(r, g, b)
+    return high < 200 and high - low <= 24
+end
 local function rowText(list, row)
     if not row or row < 1 then return nil end
     return read(function() return list.List(string.format('%d,1', row))() end)
@@ -147,6 +159,10 @@ function Return.new(mq, options)
         local me = mq.TLO.Me
         if read(function() return me.Moving() end) == true then return end
         if (tonumber(read(function() return me.Casting.ID() end)) or 0) > 0 then return end
+        if trip.beforeHubTravel then
+            local wait = trip.beforeHubTravel()
+            if wait then self.status = wait; return end
+        end
         if read(function() return me.Sitting() end) == true then mq.cmd('/stand') end
         trip.hubTries, trip.hubRetryAt = (trip.hubTries or 1) + 1, now + 15000
         stage(trip, 'bazaar', 45000)
@@ -162,7 +178,7 @@ function Return.new(mq, options)
             tonumber(read(function() return me.Z() end))
     end
 
-    function self:beginTravel(destination, finish, hubCommand, beforeHubTravel)
+    function self:beginTravel(destination, finish, hubCommand, beforeHubTravel, beforeHubRetry)
         if self.trip or options.navActive() or (options.navPaused and options.navPaused()) then return false end
         local wnd = window('WaypointsWnd')
         local short = read(function() return mq.TLO.Zone.ShortName() end)
@@ -187,7 +203,7 @@ function Return.new(mq, options)
         local trip = {
             travel = {arrived = destination.arrived, finish = finish, names = destination.names,
                 rank = destination.rank, route = destination.route},
-            continent = destination.continent, waypoint = destination.names[1], hubCommand = hubCommand,
+            continent = destination.continent, waypoint = destination.names[1], hubCommand = hubCommand, beforeHubTravel = beforeHubRetry,
         }
         self.trip = trip
         if onFoot then
@@ -309,7 +325,7 @@ function Return.new(mq, options)
                 for wi = 1, tonumber(read(function() return waypoints.Items() end)) or 0 do
                     local label = rowText(waypoints, wi)
                     local short, hops = travel.rank(label)
-                    if hops and short ~= current then
+                    if hops and short ~= current and not waypointLocked(mq, wi) then
                         travel.candidates[#travel.candidates + 1] = {continent = ci, row = wi, label = label, hops = hops}
                     end
                 end
@@ -350,6 +366,10 @@ function Return.new(mq, options)
             end
         end
         travel.selectWaitUntil = nil
+        if waypointLocked(mq, candidate.row) then
+            travel.candidateIndex = travel.candidateIndex + 1
+            return
+        end
         if tonumber(read(function() return waypoints.SelectedIndex() end)) ~= candidate.row then
             notify('WaypointsWnd', 'WaypointsList', 'listselect ' .. candidate.row)
             return
@@ -665,6 +685,10 @@ function Return.new(mq, options)
             end
             if not waypoint then
                 if trip.travel then self.status = 'Waypoint not listed: ' .. trip.waypoint .. '.' end
+                return true
+            end
+            if waypointLocked(mq, waypoint) then
+                self.status = 'Waypoint not learned: ' .. trip.waypoint .. '.'
                 return true
             end
             if selected(waypoints) ~= trip.waypoint then

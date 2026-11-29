@@ -48,3 +48,4 @@ Lua/DroidBot/EPIC_ROUTES.md
 *.update-bak
 Lua/DroidBot/.luacheckrc
 Lua/GPS/.luacheckrc
+/Lua/WaystoneHunter/tests

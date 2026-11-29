@@ -242,7 +242,7 @@ current, now, delayCount, navActive, uiOpen = 'bazaar', 0, 0, false, true
 commands = {}
 mq.TLO.Me.Combat, mq.TLO.Me.XTargetSlots = flag, function() return 0 end
 local rows = {'Castle Mistmoore', 'Greater Faydark'}
-local selectedRow, open = 1, true
+local selectedRow, open, triedLocked = 0, true, false
 local children = {
     GroupCheckbox = {Checked = flag},
     AutoAcceptCheckbox = {Checked = function() return true end},
@@ -260,6 +260,7 @@ end
 mq.cmdf = function(fmt, ...)
     local command = string.format(fmt, ...)
     selectedRow = tonumber(command:match('WaypointsList listselect (%d+)')) or selectedRow
+    if selectedRow == 1 then triedLocked = true end
 end
 local normalCmd = mq.cmd
 mq.cmd = function(command)
@@ -279,7 +280,15 @@ mq.delay = function()
     assert(delayCount < 40)
 end
 dofile('GPS/init.lua')
-assert(current == 'mistmoore' and commands[1] == '/notify WaypointsWnd SelectedWaypointButton leftmouseup')
+assert(triedLocked and current == 'mistmoore' and commands[1] == '/notify WaypointsWnd SelectedWaypointButton leftmouseup')
+current, now, delayCount, navActive, uiOpen = 'bazaar', 0, 0, false, true
+selectedRow, open, triedLocked, commands = 0, true, false, {}
+mq.TLO.WaystoneRow = function(index)
+    return function() return index == '1' and '808080 1' or 'FFFFFF 1' end
+end
+dofile('GPS/init.lua')
+assert(not triedLocked and current == 'mistmoore', 'Plugin row colors should skip the locked waypoint before selection')
+mq.TLO.WaystoneRow = nil
 print(string.format('GPS checks passed (%d zones, %d walk exits).', #data.zones, #data.exits))
 
 -- Run the GPS local-route loop against a mock MQ client without invoking ImGui.
@@ -378,6 +387,35 @@ short = 'ecommons'
 scanLocalNpcs(zone())
 pulse()
 assert(not trip and #localNpcs == 2)
+local groundDistance = 80
+mq.TLO.Ground = {Search = function(query)
+    assert(query == 'Waypoint' or query == '300')
+    return {
+        ID = function() return 300 end, DisplayName = function() return 'Waypoint' end,
+        X = function() return 12 end, Y = function() return 34 end, Z = function() return 5 end,
+        Distance3D = function() return groundDistance end,
+    }
+end}
+clock = clock + 1000
+scanLocalNpcs(zone())
+assert(localWaypoint and localWaypoint.ground)
+activateLocalNpc(localWaypoint)
+assert(commands[#commands] == '/nav locxyz 12.00 34.00 5.00 distance=1')
+groundDistance, clock = 2, clock + 500
+pulse()
+assert(not trip and status == 'Arrived at Waypoint.')
+mq.TLO.Ground = nil
+mq.TLO.WaystonePoint = function() return '-3877.11 7406.02 -234.40' end
+clock = clock + 1000
+scanLocalNpcs(zone())
+assert(localWaypoint and localWaypoint.marker)
+activateLocalNpc(localWaypoint)
+assert(commands[#commands] == '/nav locxyz -3877.11 7406.02 -234.40 distance=1')
+short = 'bazaar'
+mq.TLO.WaystonePoint = function() return 'NULL' end
+scanLocalNpcs(zone())
+pulse()
+assert(not trip and not localWaypoint)
 ]]
     local fixture = [[
 local clock, instance, nav, commands = 0, 7, false, {}

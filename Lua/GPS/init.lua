@@ -17,6 +17,7 @@ local echoName = 'Echo of the Past'
 local bazaarMap = {label = 'Magic Map'}
 local bazaarNpcNames = {'Lady Lachesis', 'A Mischievous Halfling', 'The Polymorphist', 'Purveyor of Glamour', 'Magus Alaria'}
 local localNpcZone, localNpcScanAt, localNpcs = nil, 0, {}
+local localWaypoint
 local routeWindowOpen = false
 local status = 'Choose a destination.'
 local preferMap = false
@@ -135,11 +136,58 @@ local function localNpcSpawn(target)
         and tostring(read(function() return spawn.CleanName() end)):lower() == target.label:lower() then return spawn end
 end
 
+local function waypointGround(query)
+    return read(function()
+        local item = mq.TLO.Ground.Search(tostring(query))
+        local label = tostring(item.DisplayName() or ''):lower():gsub('^the%s+', ''):gsub('[^%w]', '')
+        if label == 'waypoint' or label == 'waystone' or label == 'awaystone' then return item end
+    end)
+end
+
+local function playerPosition()
+    local me = mq.TLO.Me
+    return tonumber(read(function() return me.X() end)),
+        tonumber(read(function() return me.Y() end)),
+        tonumber(read(function() return me.Z() end))
+end
+
+local function waypointMarker()
+    local text = read(function() return mq.TLO.WaystonePoint() end)
+    if type(text) ~= 'string' then return end
+    local x, y, z = text:match('^%s*(%S+)%s+(%S+)%s+(%S+)%s*$')
+    x, y, z = tonumber(x), tonumber(y), tonumber(z)
+    if not x or not y or not z then return end
+    return {
+        X = function() return x end,
+        Y = function() return y end,
+        Z = function() return z end,
+        Distance3D = function()
+            local px, py, pz = playerPosition()
+            if px and py and pz then
+                return math.sqrt((x - px)^2 + (y - py)^2 + (z - pz)^2)
+            end
+        end,
+    }
+end
+
+local function localTargetSpawn(target)
+    if not target.ground then return localNpcSpawn(target) end
+    if target.id == 'map' then
+        if localWaypoint and localWaypoint.id == target.id and localWaypoint.zone == target.zone then
+            return localWaypoint.marker
+        end
+        return
+    end
+    local item = waypointGround(target.id)
+    if item and tonumber(read(function() return item.ID() end)) == target.id then return item end
+end
+
 local function scanLocalNpcs(current)
     local key = localZoneKey(current)
     local now = mq.gettime()
     if key == localNpcZone and now < localNpcScanAt then return end
     localNpcZone, localNpcScanAt, localNpcs = key, now + 1000, {}
+    localWaypoint = nil
     local seen = {}
     local function scanName(label)
         local query = 'npc =' .. label
@@ -154,6 +202,16 @@ local function scanLocalNpcs(current)
         end
     end
     if key then
+        local item = waypointGround('Waypoint') or waypointGround('Waystone')
+        local id = item and tonumber(read(function() return item.ID() end))
+        if id and id >= 0 then
+            localWaypoint = {id = id, zone = key, label = 'Waypoint', ground = true}
+        else
+            local marker = waypointMarker()
+            if marker then
+                localWaypoint = {id = 'map', zone = key, label = 'Waypoint', ground = true, marker = marker}
+            end
+        end
         scanName(echoName)
         if current == 'bazaar' then
             for _, label in ipairs(bazaarNpcNames) do scanName(label) end
@@ -161,6 +219,8 @@ local function scanLocalNpcs(current)
     end
     if selected == bazaarMap then
         if current ~= 'bazaar' then selected = nil end
+    elseif type(selected) == 'table' and selected.ground then
+        if not localWaypoint or selected.zone ~= key or selected.id ~= localWaypoint.id then selected = nil end
     elseif type(selected) == 'table' and (selected.zone ~= key or not seen[selected.id]) then
         selected = nil
     end
@@ -382,6 +442,18 @@ local function pulseDoorLeg(now)
     end
 end
 
+
+-- MQ2Waystones exposes the Magic Map's "RRGGBB enabled" row state.
+-- Missing or unreadable data leaves the normal travel-button check in charge.
+local function waypointLocked(mq, index)
+    local state = read(function() return mq.TLO.WaystoneRow(tostring(index))() end)
+    local r, g, b, enabled = tostring(state or ''):match('^(%x%x)(%x%x)(%x%x) ([01])$')
+    if not r then return false end
+    if enabled == '0' then return true end
+    r, g, b = tonumber(r, 16), tonumber(g, 16), tonumber(b, 16)
+    local high, low = math.max(r, g, b), math.min(r, g, b)
+    return high < 200 and high - low <= 24
+end
 local function scanMap(wnd)
     if not isOpen(wnd) then return end
     if read(function() return wnd.Child('GroupCheckbox').Checked() end) ~= false
@@ -413,7 +485,7 @@ local function scanMap(wnd)
                         best, hops = short, cost
                     end
                 end
-                if best then
+                if best and not waypointLocked(mq, wi) then
                     candidates[#candidates + 1] = {zone = best, hops = hops, continent = ci, row = wi, label = label}
                 end
             end
@@ -442,6 +514,10 @@ local function scanMap(wnd)
         return
     end
     if row(waypoints, candidate.row) ~= candidate.label then
+        trip.waypointIndex = trip.waypointIndex + 1
+        return
+    end
+    if waypointLocked(mq, candidate.row) then
         trip.waypointIndex = trip.waypointIndex + 1
         return
     end
@@ -527,11 +603,19 @@ local function pulse()
     watchProgress(now)
     if trip.localNpc then
         local label = trip.localNpc.label
-        local spawn = localNpcSpawn(trip.localNpc)
+        local spawn = localTargetSpawn(trip.localNpc)
         local distance = spawn and tonumber(read(function() return spawn.Distance3D() end))
         if not spawn then
-            finish(label .. ' is no longer in this zone.')
-        elseif distance and distance <= 15 then
+            local point = trip.groundPoint
+            local reached
+            if point then
+                local me = mq.TLO.Me
+                local x, y, z = tonumber(read(function() return me.X() end)),
+                    tonumber(read(function() return me.Y() end)), tonumber(read(function() return me.Z() end))
+                reached = x and y and z and (x - point[1])^2 + (y - point[2])^2 + (z - point[3])^2 <= 25
+            end
+            finish(reached and ('Arrived at ' .. label .. '.') or (label .. ' is no longer in this zone.'))
+        elseif distance and distance <= (trip.localNpc.ground and 3 or 15) then
             finish('Arrived at ' .. label .. '.')
         elseif now >= trip.deadline or not busy() then
             finish('MQ2Nav stopped before reaching ' .. label .. '.')
@@ -658,11 +742,11 @@ end
 local function activateLocalNpc(target)
     local label = target.label
     local current = zone()
-    local spawn = target.zone == localZoneKey(current) and localNpcSpawn(target)
+    local spawn = target.zone == localZoneKey(current) and localTargetSpawn(target)
     if not spawn then status = label .. ' is no longer in this zone.'; return end
     if trip then finish('Previous route stopped.') end
     if busy() then status = 'Stop the current MQ2Nav route before starting GPS.'; return end
-    if (tonumber(read(function() return spawn.Distance3D() end)) or math.huge) <= 15 then
+    if (tonumber(read(function() return spawn.Distance3D() end)) or math.huge) <= (target.ground and 3 or 15) then
         status = 'Already at ' .. label .. '.'
         return
     end
@@ -672,14 +756,22 @@ local function activateLocalNpc(target)
         return
     end
     local command = 'id ' .. target.id
+    local point
+    if target.ground then
+        local x, y, z = tonumber(read(function() return spawn.X() end)),
+            tonumber(read(function() return spawn.Y() end)), tonumber(read(function() return spawn.Z() end))
+        if not x or not y or not z then status = 'Waypoint coordinates are unavailable.'; return end
+        point = {x, y, z}
+        command = string.format('locxyz %.2f %.2f %.2f', x, y, z)
+    end
     if read(function() return mq.TLO.Navigation.PathExists(command)() end) == false then
         status = 'No MQ2Nav path to ' .. label .. '.'
         return
     end
     history = {name(current)}
-    trip = {localNpc = target, lastZone = current, ownsNav = true}
+    trip = {localNpc = target, groundPoint = point, lastZone = current, ownsNav = true}
     routeWindowOpen = true
-    mq.cmd('/nav ' .. command .. ' distance=12')
+    mq.cmd('/nav ' .. command .. (target.ground and ' distance=1' or ' distance=12'))
     phase('localNpc', 'Navigating to ' .. label .. '.', 180000)
 end
 
@@ -717,13 +809,6 @@ local function navButton(label, active)
     local clicked = ImGui.Button(label)
     ImGui.PopStyleColor()
     return clicked
-end
-
-local function playerPosition()
-    local me = mq.TLO.Me
-    return tonumber(read(function() return me.X() end)),
-        tonumber(read(function() return me.Y() end)),
-        tonumber(read(function() return me.Z() end))
 end
 
 local function drawCompass(dx, dy, radius)
@@ -801,7 +886,7 @@ end
 
 local function drawOverview(current)
     local destination = trip and (trip.localMap and bazaarMap or trip.localNpc or trip.goal) or selected
-    local echo = type(destination) == 'table' and destination.zone == localZoneKey(current) and localNpcSpawn(destination)
+    local echo = type(destination) == 'table' and destination.zone == localZoneKey(current) and localTargetSpawn(destination)
     local firstLeg = trip and trip.path and trip.path[1]
     local x, y, z = playerPosition()
     local dx, dy, distance
@@ -1051,7 +1136,8 @@ end
 
 local function drawLocalTargets(current)
     local hasLocalNpcs = #localNpcs > 0 and localNpcZone == localZoneKey(current)
-    if current ~= 'bazaar' and not hasLocalNpcs then return end
+    local waypoint = localWaypoint and localWaypoint.zone == localZoneKey(current) and localWaypoint
+    if current ~= 'bazaar' and not hasLocalNpcs and not waypoint then return end
     ImGui.TextDisabled('Local destinations')
     if current == 'bazaar' then
         local door = mq.TLO.DoorTarget
@@ -1062,6 +1148,19 @@ local function drawLocalTargets(current)
         if drawDestinationRow('##bazaarMap', bazaarMap.label, distance, selected == bazaarMap, true) then
             selected = bazaarMap
             if not (trip and trip.localMap) then request = bazaarMap end
+        end
+    end
+    if waypoint then
+        local item = localTargetSpawn(waypoint)
+        if item then
+            local distance = tonumber(read(function() return item.Distance3D() end))
+            local active = type(selected) == 'table' and selected.ground and selected.id == waypoint.id
+            if drawDestinationRow('##localWaypoint', waypoint.label, distance, active, true) then
+                selected = waypoint
+                if not (trip and trip.localNpc and trip.localNpc.ground and trip.localNpc.id == waypoint.id) then
+                    request = waypoint
+                end
+            end
         end
     end
     for _, target in ipairs(hasLocalNpcs and localNpcs or {}) do
