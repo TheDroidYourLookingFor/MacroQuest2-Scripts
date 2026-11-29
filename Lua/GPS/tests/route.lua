@@ -31,8 +31,41 @@ local _, guideExits = planner.index(data, guidePath)
 os.remove(guidePath)
 local localExits = guideExits.ecommons
 assert(#localExits == #exits.ecommons + 1 and localExits[1] == exits.ecommons[1])
-local added = localExits[#localExits]
+local added
+for _, edge in ipairs(localExits) do
+    if edge[2] == 'qeynos' and not edge.extra then added = edge end
+end
 assert(added[2] == 'qeynos' and added[3] == 20 and added[4] == 10 and added[5] == -30)
+-- Backup connections never change a route the confirmed exits can make.
+do
+    local function sample()
+        return {zones = {{'a', 'A'}, {'b', 'B'}, {'c', 'C'}, {'d', 'D'}},
+            exits = {{'a', 'b', 0, 0, 0}, {'b', 'c', 0, 0, 0}},
+            extra = {{'a', 'c', 5, 5, 0, door = 3}, {'a', 'b', 900, 0, 0}, {'a', 'b', 10, 0, 0},
+                {'c', 'd', 0, 0, 0}}}
+    end
+    local _, ways = planner.index(sample())
+    assert(#ways.a == 3, 'a walk backup beside the usual spot is dropped')
+    local primary, door, spare = ways.a[1], ways.a[2], ways.a[3]
+    for _, search in ipairs({planner.path, planner.shortest}) do
+        local normal = assert(search(ways, 'a', 'c', {}))
+        assert(#normal == 2 and normal[1] == primary and not planner.usesBackup(normal))
+        local retry = assert(search(ways, 'a', 'b', {[primary] = true}))
+        assert(retry[1] == spare and not planner.usesBackup(retry), 'another spot for a failed exit')
+        local onlyBackup = assert(search(ways, 'a', 'd', {}))
+        assert(planner.usesBackup(onlyBackup) and onlyBackup[#onlyBackup][2] == 'd')
+        assert(search(ways, 'a', 'c', {[primary] = true, [spare] = true})[1] == door)
+    end
+    local hops = planner.hopsTo(ways, 'd', {})
+    assert(hops.c > 1000 and hops.a > 1000)
+    assert(planner.hopsTo(ways, 'c', {}).a == 2)
+end
+local doors, walks = 0, 0
+for _, edge in ipairs(data.extra) do
+    assert(names[edge[1]] and names[edge[2]] and edge[1] ~= edge[2])
+    if edge.door then doors = doors + 1 else walks = walks + 1 end
+end
+assert(doors > 200 and walks > 100)
 local odusRoute = assert(planner.path(exits, 'erudnext', 'paineel', {}))
 assert(#odusRoute == 2 and odusRoute[1][2] == 'tox' and odusRoute[2][2] == 'paineel')
 local returnOdus = assert(planner.path(exits, 'paineel', 'erudnext', {}))
@@ -477,4 +510,52 @@ assert(#recents == 5 and recents[1] == 'befallen' and favorites[1] == 'ecommons'
     os.remove(dir .. '/RatQuestGPS-places.txt')
     os.remove(dir)
     print('GPS routing, stall, settings and favorites checks passed.')
+end
+
+-- A door leg targets the door by number, checks where it is, then walks up and clicks it.
+do
+    local file = assert(io.open('GPS/init.lua', 'r'))
+    local source = file:read('*a'):gsub('\r', '')
+    file:close()
+    local first = assert(source:find('local function giveUpLeg', 1, true))
+    local last = assert(source:find('local function scanMap', first, true))
+    local commands, state = {}, {id = 0, x = 20, distance = 100, nav = false}
+    local env = setmetatable({
+        mq = {cmd = function(text) commands[#commands + 1] = text end, TLO = {DoorTarget = {
+            ID = function() return state.id end, X = function() return state.x end,
+            Y = function() return 10 end, Distance3D = function() return state.distance end}}},
+        read = function(fn) local ok, value = pcall(fn); return ok and value or nil end,
+        busy = function() return state.nav end, cleanMotion = function() state.nav = false end,
+        phase = function(name) env_phase = name end, name = tostring,
+    }, {__index = _G})
+    local code = source:sub(first, last - 1) .. '\nreturn pulseDoorLeg'
+    local chunk
+    if setfenv then chunk = assert(loadstring(code)); setfenv(chunk, env)
+    else chunk = assert(load(code, 'door', 't', env)) end
+    local pulseDoor = chunk()
+    local leg = {'a', 'b', 20, 10, 0, door = 7}
+    local function reset() env.trip, env_phase, commands = {leg = leg, blocked = {}, legStarted = 0,
+        doorClicks = 0, doorWalks = 0}, nil, {} end
+    reset()
+    pulseDoor(100)
+    assert(commands[1] == '/doortarget id 7')
+    state.id = 7
+    pulseDoor(500)
+    assert(commands[#commands] == '/nav door distance=12')
+    state.distance = 10
+    for click = 1, 3 do
+        pulseDoor(1000 * click)
+        assert(commands[#commands] == '/click left door' and not env.trip.blocked[leg])
+    end
+    pulseDoor(5000)
+    assert(env.trip.blocked[leg] and env_phase == 'plan', 'gives up after three clicks')
+    reset()
+    state.x = 500
+    pulseDoor(100)
+    assert(env.trip.blocked[leg] and #commands == 0, 'never clicks a door in the wrong place')
+    reset()
+    state.id = 0
+    pulseDoor(6000)
+    assert(env.trip.blocked[leg], 'a missing door is skipped')
+    print('GPS door checks passed')
 end

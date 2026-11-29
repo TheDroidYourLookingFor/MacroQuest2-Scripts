@@ -286,7 +286,7 @@ end
 local function plan(current)
     local direct = trip.directExit
     for _, edge in ipairs(exits[current] or {}) do
-        if edge[2] == trip.goal then
+        if edge[2] == trip.goal and not edge.extra then
             trip.walkOnly = true
             break
         end
@@ -308,7 +308,8 @@ local function plan(current)
             trip.path = planner.path(exits, current, trip.goal, trip.blocked, zoneEnabled)
         end
         local preferHub = trip.path and #trip.path > 1 and (preferMap or current == 'bazaar') and not transportBlocked()
-        if (not trip.path or preferHub) and beginMap(current) then return end
+        -- The Magic Map is tried before any route the backup data alone knows.
+        if (not trip.path or preferHub or planner.usesBackup(trip.path)) and beginMap(current) then return end
     end
     if not trip.path then
         if trip.walkOnly then
@@ -326,6 +327,12 @@ local function plan(current)
         return
     end
     trip.leg, trip.initialDistance, trip.etaSample, trip.legSpeed, trip.legDistance = leg, nil, nil, nil, nil
+    if leg.door then
+        trip.doorClicks, trip.doorWalks = 0, 0
+        mq.cmd(string.format('/doortarget id %d', leg.door))
+        phase('doorLeg', 'Using the door to ' .. name(leg[2]), 180000)
+        return
+    end
     local command = string.format('locxyz %.3f %.3f %.3f', leg[3], leg[4], leg[5])
     if read(function() return mq.TLO.Navigation.PathExists(command)() end) == false then
         trip.blocked[leg] = true
@@ -335,6 +342,44 @@ local function plan(current)
     trip.ownsNav = true
     mq.cmd('/nav ' .. command .. ' distance=2')
     phase('walk', 'Next zone: ' .. name(leg[2]), 180000)
+end
+
+local function giveUpLeg(message)
+    cleanMotion()
+    trip.blocked[trip.leg] = true
+    phase('plan', message, 10000)
+end
+
+-- Walk to a zone door and click it. The door must be where the data says, so a
+-- server that numbers its doors differently never gets the wrong one clicked.
+local function pulseDoorLeg(now)
+    local leg = trip.leg
+    local door = mq.TLO.DoorTarget
+    if tonumber(read(function() return door.ID() end)) ~= leg.door then
+        if now - trip.legStarted >= 5000 then giveUpLeg('Door not found. Recalculating.'); return end
+        mq.cmd(string.format('/doortarget id %d', leg.door))
+        trip.nextPoll = now + 750
+        return
+    end
+    local x = tonumber(read(function() return door.X() end))
+    local y = tonumber(read(function() return door.Y() end))
+    if not x or not y or (x - leg[3])^2 + (y - leg[4])^2 > 60^2 then
+        giveUpLeg('That door is not where expected. Recalculating.')
+        return
+    end
+    if (tonumber(read(function() return door.Distance3D() end)) or math.huge) <= 18 then
+        if trip.doorClicks >= 3 then giveUpLeg('The door did not zone. Recalculating.'); return end
+        cleanMotion()
+        mq.cmd('/click left door')
+        trip.doorClicks = trip.doorClicks + 1
+        trip.nextPoll = now + 4000
+    elseif not busy() then
+        if trip.doorWalks >= 2 then giveUpLeg('MQ2Nav could not reach the door. Recalculating.'); return end
+        trip.doorWalks = trip.doorWalks + 1
+        trip.ownsNav = true
+        mq.cmd('/nav door distance=12')
+        trip.nextPoll = now + 1500
+    end
 end
 
 local function scanMap(wnd)
@@ -418,7 +463,7 @@ end
 -- without progress, or MAX_LEG_MS in total. Without a position the fixed
 -- phase timeout still applies.
 local function watchProgress(now)
-    if trip.phase ~= 'walk' and not trip.localNpc then return end
+    if trip.phase ~= 'walk' and trip.phase ~= 'doorLeg' and not trip.localNpc then return end
     local x = tonumber(read(function() return mq.TLO.Me.X() end))
     local y = tonumber(read(function() return mq.TLO.Me.Y() end))
     if not x or not y then return end
@@ -465,7 +510,7 @@ local function pulse()
     local now = mq.gettime()
     if pauseRequested then
         pauseRequested = false
-        if trip.ownsNav and (trip.phase == 'walk' or trip.localNpc or trip.localMap) and busy() then
+        if trip.ownsNav and (trip.phase == 'walk' or trip.phase == 'doorLeg' or trip.localNpc or trip.localMap) and busy() then
             mq.cmd('/nav pause')
             if trip.pausedAt then
                 trip.deadline = trip.deadline + now - trip.pausedAt
@@ -509,7 +554,7 @@ local function pulse()
         return
     end
     if now >= trip.deadline then
-        if trip.phase == 'walk' or trip.phase == 'cross' then
+        if trip.phase == 'walk' or trip.phase == 'cross' or trip.phase == 'doorLeg' then
             cleanMotion()
             trip.blocked[trip.leg] = true
             phase('plan', 'Exit did not zone. Recalculating.', 10000)
@@ -524,6 +569,8 @@ local function pulse()
     end
     if trip.phase == 'plan' then
         plan(current)
+    elseif trip.phase == 'doorLeg' then
+        pulseDoorLeg(now)
     elseif trip.phase == 'aa' then
         if not transportBlocked() and read(function() return mq.TLO.Me.AltAbilityReady('Bazaar and Back')() end) ~= false then
             mq.cmd('/alt act 331')
@@ -858,7 +905,7 @@ local function drawRouteWindow()
             local candidate = trip.waypointCandidates and trip.waypointCandidates[trip.waypointIndex]
             if candidate then ImGui.TextWrapped('Magic Map  /  ' .. name(candidate.zone)) end
         end
-        if trip.path and #trip.path > 0 and (trip.phase == 'walk' or trip.phase == 'cross') then
+        if trip.path and #trip.path > 0 and (trip.phase == 'walk' or trip.phase == 'cross' or trip.phase == 'doorLeg') then
             if ImGui.BeginTable('##route_steps', 2) then
                 ImGui.TableSetupColumn('Crossing', ImGuiTableColumnFlags.WidthStretch)
                 ImGui.TableSetupColumn('ETA', ImGuiTableColumnFlags.WidthFixed, (ImGui.CalcTextSize('Pending')))
@@ -940,7 +987,7 @@ local function drawControls()
     if not canGo then ImGui.EndDisabled() end
 
     ImGui.SameLine()
-    local canPause = trip and trip.ownsNav and (trip.phase == 'walk' or trip.localNpc or trip.localMap)
+    local canPause = trip and trip.ownsNav and (trip.phase == 'walk' or trip.phase == 'doorLeg' or trip.localNpc or trip.localMap)
     if not canPause then ImGui.BeginDisabled() end
     if ImGui.Button(trip and trip.pausedAt and 'Resume' or 'Pause', secondary, 26) and canPause then
         pauseRequested = true
@@ -1045,7 +1092,8 @@ local function drawConnections(current)
             local active = (trip and trip.directExit == edge) or selected == edge[2]
             local distance = x and y and z and math.sqrt((edge[3] - x)^2 + (edge[4] - y)^2 + (edge[5] - z)^2)
             local clicked = drawDestinationRow('##exit_' .. edge[2] .. '_' .. index,
-                name(edge[2]) .. (enabled and '' or ' (disabled)'), distance, active, enabled)
+                name(edge[2]) .. (edge.door and ' (door)' or edge.extra and ' (backup)' or '')
+                    .. (enabled and '' or ' (disabled)'), distance, active, enabled)
             if clicked and enabled and not (trip and trip.directExit == edge) then
                 selected = edge[2]
                 request = edge

@@ -1,13 +1,33 @@
 local GPS = {}
 
-function GPS.path(exits, start, goal, blocked, enabled)
+-- Backup exits stay out of the first search, except another spot or door for a
+-- crossing whose usual exits have all failed.
+local function confirmed(edge, blocked)
+    if not edge.extra then return true end
+    if not edge.primaries then return false end
+    for _, primary in ipairs(edge.primaries) do
+        if not blocked[primary] then return false end
+    end
+    return true
+end
+
+-- True when a route relies on a connection that only the backup data knows.
+function GPS.usesBackup(route)
+    for _, edge in ipairs(route or {}) do
+        if edge.extra and not edge.primaries then return true end
+    end
+    return false
+end
+
+local function fewestHops(exits, start, goal, blocked, enabled, backups)
     local queue, seen, previous = {start}, {[start] = true}, {}
     local head = 1
     while head <= #queue and not seen[goal] do
         local zone = queue[head]
         head = head + 1
         for _, edge in ipairs(exits[zone] or {}) do
-            if not seen[edge[2]] and not blocked[edge] and (not enabled or enabled(edge[2])) then
+            if not seen[edge[2]] and not blocked[edge] and (not enabled or enabled(edge[2]))
+                and (backups or confirmed(edge, blocked)) then
                 seen[edge[2]], previous[edge[2]] = true, edge
                 queue[#queue + 1] = edge[2]
             end
@@ -23,6 +43,11 @@ function GPS.path(exits, start, goal, blocked, enabled)
     return route
 end
 
+function GPS.path(exits, start, goal, blocked, enabled)
+    return fewestHops(exits, start, goal, blocked, enabled, false)
+        or fewestHops(exits, start, goal, blocked, enabled, true)
+end
+
 local CROSSING_COST, UNKNOWN_WALK = 3000, 4000
 
 local function span(x, y, z, edge)
@@ -32,11 +57,12 @@ end
 -- Least estimated walking distance. A leg is measured in a straight line from
 -- the arrival point (the exit leading back) to the next exit. origin is the
 -- player position {x, y, z} in the start zone, when known.
-function GPS.shortest(exits, start, goal, blocked, enabled, origin)
+local function leastWalk(exits, start, goal, blocked, enabled, origin, backups)
     if start == goal then return {} end
     local cost, previous, done, open = {}, {}, {}, {}
     local function usable(edge)
         return not blocked[edge] and (not enabled or enabled(edge[2]))
+            and (backups or confirmed(edge, blocked))
     end
     local function offer(edge, total, parent)
         if cost[edge] and cost[edge] <= total then return end
@@ -83,11 +109,17 @@ function GPS.shortest(exits, start, goal, blocked, enabled, origin)
     end
 end
 
-function GPS.hopsTo(exits, goal, blocked, enabled)
+function GPS.shortest(exits, start, goal, blocked, enabled, origin)
+    return leastWalk(exits, start, goal, blocked, enabled, origin, false)
+        or leastWalk(exits, start, goal, blocked, enabled, origin, true)
+end
+
+local function countHops(exits, goal, blocked, enabled, backups)
     local incoming = {}
     for _, outgoing in pairs(exits) do
         for _, edge in ipairs(outgoing) do
-            if not blocked[edge] and (not enabled or enabled(edge[1])) then
+            if not blocked[edge] and (not enabled or enabled(edge[1]))
+                and (backups or confirmed(edge, blocked)) then
                 local destination = edge[2]
                 incoming[destination] = incoming[destination] or {}
                 table.insert(incoming[destination], edge[1])
@@ -105,6 +137,15 @@ function GPS.hopsTo(exits, goal, blocked, enabled)
                 queue[#queue + 1] = origin
             end
         end
+    end
+    return hops
+end
+
+-- Zones that need a backup connection sort after every confirmed one.
+function GPS.hopsTo(exits, goal, blocked, enabled)
+    local hops = countHops(exits, goal, blocked, enabled, false)
+    for zone, count in pairs(countHops(exits, goal, blocked, enabled, true)) do
+        if not hops[zone] then hops[zone] = count + 1000 end
     end
     return hops
 end
@@ -163,6 +204,31 @@ function GPS.index(data, zoneGuidePath)
         table.insert(exits[edge[1]], edge)
     end
     addZoneGuideExits(zoneGuidePath, names, exits)
+    local function nearby(a, b)
+        return (a[3] - b[3])^2 + (a[4] - b[4])^2 + (a[5] - b[5])^2 < 150^2
+    end
+    local known = {}
+    for origin, outgoing in pairs(exits) do
+        for _, edge in ipairs(outgoing) do
+            local key = origin .. '>' .. edge[2]
+            known[key] = known[key] or {}
+            table.insert(known[key], edge)
+        end
+    end
+    for _, edge in ipairs(data.extra or {}) do
+        if names[edge[1]] and names[edge[2]] then
+            local primaries = known[edge[1] .. '>' .. edge[2]]
+            local duplicate = false
+            for _, primary in ipairs(primaries or {}) do
+                if not edge.door and nearby(primary, edge) then duplicate = true end
+            end
+            if not duplicate then
+                edge.extra, edge.primaries = true, primaries
+                exits[edge[1]] = exits[edge[1]] or {}
+                table.insert(exits[edge[1]], edge)
+            end
+        end
+    end
     return names, exits
 end
 

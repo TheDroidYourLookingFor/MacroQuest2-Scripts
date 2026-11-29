@@ -171,7 +171,8 @@ function Return.new(mq, options)
         local mapOpen = open(wnd)
         if not onFoot and short and not atBazaar and not mapOpen and destination.walkPath and destination.route then
             local path = destination.walkPath()
-            onFoot = path ~= nil and #path == 1
+            -- Unconfirmed backup connections never replace the Magic Map.
+            onFoot = path ~= nil and #path == 1 and not path[1].extra
         end
         if not onFoot and not mapOpen and not atBazaar and hubCommand == '' then
             return false, 'Set your RatQuest Bazaar travel command in the Epic Farm Travel tab.'
@@ -376,6 +377,13 @@ function Return.new(mq, options)
             self.status = 'Targeting the entrance orb to ' .. edge[2] .. '.'
             stage(trip, 'entrance', 5000)
             mq.cmd('/doortarget ' .. (edge.switchId and ('id ' .. edge.switchId) or edge.switch))
+            return
+        end
+        if edge.door then
+            trip.walkEdge, trip.walkOrigin = edge, zone
+            self.status = 'Targeting the door to ' .. edge[2] .. '.'
+            stage(trip, 'entrance', 5000)
+            mq.cmd('/doortarget id ' .. edge.door)
             return
         end
         local navX, navY, navZ, navDist = edge[3], edge[4], edge[5], 2
@@ -733,7 +741,23 @@ function Return.new(mq, options)
                 local door = mq.TLO.DoorTarget
                 local name = tostring(read(function() return door.Name() end) or '')
                 local distance = tonumber(read(function() return door.Distance3D() end))
-                if name:lower() ~= trip.walkEdge.switch:lower() or not distance then return true end
+                local number = trip.walkEdge.door
+                if number then
+                    if tonumber(read(function() return door.ID() end)) ~= number then
+                        mq.cmd('/doortarget id ' .. number)
+                        return true
+                    end
+                    -- Never click a door that is not where the route data puts it.
+                    local x = tonumber(read(function() return door.X() end))
+                    local y = tonumber(read(function() return door.Y() end))
+                    if not x or not y or not distance then return true end
+                    if (x - trip.walkEdge[3]) ^ 2 + (y - trip.walkEdge[4]) ^ 2 > 3600 then
+                        self:cancel('The door to ' .. trip.walkEdge[2] .. ' is not where expected.')
+                        return false
+                    end
+                elseif name:lower() ~= trip.walkEdge.switch:lower() or not distance then
+                    return true
+                end
                 if distance <= 18 then
                     if trip.ownsNav and options.navActive() then mq.cmd('/nav stop') end
                     trip.ownsNav = nil

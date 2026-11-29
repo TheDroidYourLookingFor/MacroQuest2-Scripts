@@ -58,7 +58,7 @@ function isDroidBotFeigning()
 end
 
 APP_NAME = 'Droid Bot'
-APP_VERSION = '0.6.16'
+APP_VERSION = '0.6.18'
 APP_TITLE = APP_NAME .. ' v' .. APP_VERSION
 APP_ECHO_PREFIX = '[' .. APP_NAME .. ']'
 
@@ -4735,6 +4735,41 @@ function stopNavigation()
     if cmd ~= '' and (navigationActive() or (state.navInProgress and navigationPaused())) then mq.cmd(cmd) end
 end
 
+-- Dragon Necropolis grates (usually pairs) can stop movement without being opened.
+-- When we are trying to move but are not getting anywhere, click the closed one.
+function openStuckGrate()
+    local now = mq.gettime()
+    if now < (state.grateCheckAt or 0) then return end
+    state.grateCheckAt = now + 200
+    local trying = safeCall(function()
+        return not mq.TLO.Me.Zoning() and (mq.TLO.Navigation.Active() == true or mq.TLO.Me.Moving() == true)
+    end, false)
+    if not trying then state.grateStuck = nil return end
+    local x, y, z = getMePosition()
+    local stuck = state.grateStuck
+    if not stuck or distance3d(stuck.x, stuck.y, stuck.z, x, y, z) > 3 then
+        state.grateStuck = {x = x, y = y, z = z, since = now}
+        return
+    end
+    if now - stuck.since < 1200 then return end
+    local nearest = tonumber(safeCall(function() return mq.TLO.Switch('nearest').ID() end, nil))
+    if not nearest then return end
+    -- The other half of a pair has the next or previous number.
+    for _, id in ipairs({nearest, nearest - 1, nearest + 1}) do
+        if safeCall(function()
+            local door = mq.TLO.Switch(id)
+            return tostring(door.Name()):upper() == 'CRATEG' and door.Open() == false
+                and (tonumber(door.Distance3D()) or math.huge) <= 25
+        end, false) then
+            mq.cmd('/doortarget id ' .. id)
+            mq.cmd('/click left door')
+            -- Give it time to swing; clicking again would close it.
+            state.grateCheckAt = now + 2500
+            return
+        end
+    end
+end
+
 function rememberLockedDoorBlock()
     local zoneKey = currentZoneKey()
     if not zoneKey then return end
@@ -4911,6 +4946,7 @@ function runNavigation(cmd, arrival, timeoutMs, keepGoing, onResult, chase, time
     end
 
     while true do
+        openStuckGrate()
         arrived, reason = pollNavigation(route)
         if arrived ~= nil then return finishNavigation(route, arrived, reason) end
         mq.delay(100)
@@ -17719,6 +17755,7 @@ local loopOk, loopError = xpcall(function()
         end
         -- Cast messages are otherwise read only during attack casts and would queue up.
         pumpHuntCastEvents()
+        openStuckGrate()
         mq.doevents('DroidDeathNotice')
         mq.doevents('DroidDeathNoticeShort')
         mq.doevents('DroidCrawlStatus')
