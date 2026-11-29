@@ -58,7 +58,7 @@ function isDroidBotFeigning()
 end
 
 APP_NAME = 'Droid Bot'
-APP_VERSION = '0.6.12'
+APP_VERSION = '0.6.14'
 APP_TITLE = APP_NAME .. ' v' .. APP_VERSION
 APP_ECHO_PREFIX = '[' .. APP_NAME .. ']'
 
@@ -7017,9 +7017,16 @@ function currentZoneId()
     return tonumber(safeCall(function() return mq.TLO.Zone.ID() end, 0) or 0) or 0
 end
 
+-- RatQuest has no wait on Bazaar and Back, and the client's ready flag can say otherwise.
+function bazaarAABlocked()
+    return not DROID_RATQUEST_RETURN
+        and safeCall(function() return mq.TLO.Me.AltAbilityReady('Bazaar and Back')() end, nil) == false
+end
+
 -- Seconds remaining before /alt activate 331 may be used again, per the local
 -- cooldown we enforce (the server has a real 2-minute timer on it).
 local function bagVendorAACooldownRemaining()
+    if DROID_RATQUEST_RETURN then return 0 end
     local cd = tonumber(config.bagVendorAACooldownSec or 120) or 120
     cd = cd + (tonumber(config.bagVendorAACooldownBufferSec or 0) or 0)
     local elapsed = os.time() - (tonumber(state.bagVendorLastAAUse or 0) or 0)
@@ -7040,7 +7047,7 @@ local function bagVendorAAReady()
     if bagVendorAACooldownRemaining() > 0 then return false end
     local cmd = resolveBagVendorAACmd():lower()
     if cmd:match('^/alt%s+act%s+331$') or cmd:match('^/alt%s+activate%s+331$') then
-        if safeCall(function() return mq.TLO.Me.AltAbilityReady('Bazaar and Back')() end, nil) == false then
+        if bazaarAABlocked() then
             return false
         end
     end
@@ -14069,7 +14076,7 @@ function pulseDroidBotEpicFarm()
             end, command, usesBazaarAA and function()
                 local remaining = bagVendorAACooldownRemaining()
                 if remaining > 0 then return string.format('Bazaar and Back ready in %ds.', remaining) end
-                if safeCall(function() return mq.TLO.Me.AltAbilityReady('Bazaar and Back')() end, nil) == false then
+                if bazaarAABlocked() then
                     return 'Waiting for Bazaar and Back to become ready.'
                 end
                 state.bagVendorLastAAUse = os.time()
@@ -15166,7 +15173,7 @@ function beginMythicSiegeLaunch(profileKey, kind)
     end, command, usesBazaarAA and function()
         local remaining = bagVendorAACooldownRemaining()
         if remaining > 0 then return string.format('Bazaar and Back ready in %ds.', remaining) end
-        if safeCall(function() return mq.TLO.Me.AltAbilityReady('Bazaar and Back')() end, nil) == false then
+        if bazaarAABlocked() then
             return 'Waiting for Bazaar and Back to become ready.'
         end
         state.bagVendorLastAAUse = os.time()
@@ -15445,7 +15452,7 @@ function pulseMythicIdleBazaarWait()
         if remaining > 0 then
             return 'cooldown', string.format('Bazaar and Back ready in %ds to wait safely in the Bazaar.', remaining)
         end
-        if safeCall(function() return mq.TLO.Me.AltAbilityReady('Bazaar and Back')() end, nil) == false then
+        if bazaarAABlocked() then
             return 'cooldown', 'Waiting for Bazaar and Back AA to return to the Bazaar.'
         end
     end
@@ -16349,7 +16356,7 @@ function pulseMythicCrawlQueue()
     end, '/alt act 331', function()
         local remaining = bagVendorAACooldownRemaining()
         if remaining > 0 then return string.format('Bazaar and Back ready in %ds.', remaining) end
-        if safeCall(function() return mq.TLO.Me.AltAbilityReady('Bazaar and Back')() end, nil) == false then
+        if bazaarAABlocked() then
             return 'Waiting for Bazaar and Back.'
         end
         state.bagVendorLastAAUse = os.time()
@@ -16373,6 +16380,9 @@ function drawMythicCrawlQueue(busy)
     ImGui.Text('Start a Crawl')
     config.ratQuestRepeatMythic = track(ImGui.Checkbox('Keep hunting and repeat crawls after lockout', config.ratQuestRepeatMythic),
         config.ratQuestRepeatMythic)
+    local autoContinue = config.ratQuestAutoContinue ~= false
+    config.ratQuestAutoContinue = track(ImGui.Checkbox('Auto-click CONTINUE on the finish screen', autoContinue), autoContinue)
+    if autoContinue and not config.ratQuestAutoContinue and DROID_FINISH_SCREEN then DROID_FINISH_SCREEN.pending = nil end
     local keys = {}
     for _, entry in ipairs(DROIDBOT_MYTHIC_CRAWLS) do keys[#keys + 1] = entry.title end
     local function detailsFor(key)
@@ -16872,7 +16882,7 @@ function pulseMythicSiegeReturn()
         trip.status = string.format('Waiting %d seconds for Bazaar and Back to be ready.', remaining)
         return
     end
-    if safeCall(function() return mq.TLO.Me.AltAbilityReady('Bazaar and Back')() end, nil) == false then
+    if bazaarAABlocked() then
         trip.status = 'Waiting for Bazaar and Back to be ready.'
         return
     end
@@ -17507,7 +17517,7 @@ mq.event('DroidMythicSiegeCleared', 'Mythic Siege: #1# is cleared!', function(li
 end)
 -- No leading wildcard, so another player quoting this line cannot trigger a click.
 mq.event('DroidMythicReward', 'Your Mythic reward, #*# has been placed in your inventory#*#', function()
-    if DROID_FINISH_SCREEN then DROID_FINISH_SCREEN:arm() end
+    if config.ratQuestAutoContinue ~= false and DROID_FINISH_SCREEN then DROID_FINISH_SCREEN:arm() end
 end)
 mq.event('DroidMythicSiegeOffer', '#*#', captureDroidMythicSiegeLinks, {keepLinks = true})
 mq.event('DroidMythicOffer', '#*#', function(line)

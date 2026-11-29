@@ -147,8 +147,6 @@ function Return.new(mq, options)
         local me = mq.TLO.Me
         if read(function() return me.Moving() end) == true then return end
         if (tonumber(read(function() return me.Casting.ID() end)) or 0) > 0 then return end
-        if command:lower():match('^/alt%s+act%a*%s+331$')
-            and read(function() return me.AltAbilityReady('Bazaar and Back')() end) == false then return end
         if read(function() return me.Sitting() end) == true then mq.cmd('/stand') end
         trip.hubTries, trip.hubRetryAt = (trip.hubTries or 1) + 1, now + 15000
         stage(trip, 'bazaar', 45000)
@@ -470,12 +468,10 @@ function Return.new(mq, options)
         end
 
         if trip.phase == 'expeditionHub' then
-            if read(function() return mq.TLO.Me.AltAbilityReady('Bazaar and Back')() end) ~= false then
-                stage(trip, 'bazaar', 45000)
-                self.status = 'Traveling to the Bazaar Magic Map.'
-                if options.onBazaarAA then options.onBazaarAA() end
-                mq.cmd('/alt act 331')
-            end
+            stage(trip, 'bazaar', 45000)
+            self.status = 'Traveling to the Bazaar Magic Map.'
+            if options.onBazaarAA then options.onBazaarAA() end
+            mq.cmd('/alt act 331')
             return true
         end
 
