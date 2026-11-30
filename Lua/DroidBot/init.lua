@@ -59,7 +59,7 @@ function isDroidBotFeigning()
 end
 
 APP_NAME = 'Droid Bot'
-APP_VERSION = '0.6.33'
+APP_VERSION = '0.6.35'
 APP_TITLE = APP_NAME .. ' v' .. APP_VERSION
 APP_ECHO_PREFIX = '[' .. APP_NAME .. ']'
 
@@ -4746,41 +4746,53 @@ function openStuckGrate()
     if now < (state.grateCheckAt or 0) then return end
     state.grateCheckAt = now + 200
     local trying = safeCall(function()
-        return not mq.TLO.Me.Zoning() and (mq.TLO.Navigation.Active() == true or mq.TLO.Me.Moving() == true)
+        return not mq.TLO.Me.Zoning() and mq.TLO.Navigation.Paused() ~= true
+            and (mq.TLO.Navigation.Active() == true or mq.TLO.Me.Moving() == true)
     end, false)
     if not trying then state.grateStuck = nil return end
     local x, y, z = getMePosition()
     local stuck = state.grateStuck
     if not stuck or distance3d(stuck.x, stuck.y, stuck.z, x, y, z) > 3 then
-        state.grateStuck = {x = x, y = y, z = z, since = now}
+        state.grateStuck = {x = x, y = y, z = z, since = now, triedAt = {}}
         return
     end
     if now - stuck.since < 1200 then return end
-    local candidates = {}
-    local function consider(id, isStuckDoor, reach)
+    local closest, closestDistance = nil, math.huge
+    local function consider(id, reach)
+        if now < (stuck.triedAt[id] or 0) then return end
         safeCall(function()
             local door = mq.TLO.Switch(id)
             local distance = tonumber(door.Distance3D())
-            if isStuckDoor(tostring(door.Name()):upper()) and door.Open() == false
-                and distance and distance <= reach then
-                candidates[#candidates + 1] = {id = id, distance = distance}
+            if door.Open() == false and distance and distance <= reach and distance < closestDistance then
+                closest, closestDistance = id, distance
             end
         end)
     end
-    -- Big doors: each half is measured from its far edge, so allow more room.
-    for _, id in ipairs({1, 2, 3, 4, 5, 15, 16, 18, 60, 61, 63}) do
-        consider(id, function(label) return label:find('^DNDOOR2') ~= nil end, 50)
+    local zone = safeCall(function() return mq.TLO.Zone.ShortName() end, '')
+    if zone == 'necropolis' then
+        local zoneKey = currentZoneKey()
+        if not state.necropolisDoors or state.necropolisDoorZone ~= zoneKey then
+            state.necropolisDoorZone, state.necropolisDoors = zoneKey, {}
+            -- MQ2 Switch indexes numbers by the client's one-byte door ID.
+            for id = 0, 255 do
+                local label = safeCall(function() return mq.TLO.Switch(id).Name() end, '')
+                if tostring(label):upper():match('^DNDOOR%d') then
+                    state.necropolisDoors[#state.necropolisDoors + 1] = id
+                end
+            end
+        end
+        for _, id in ipairs(state.necropolisDoors) do consider(id, 50) end
     end
     local nearest = tonumber(safeCall(function() return mq.TLO.Switch('nearest').ID() end, nil))
     if nearest then
-        -- The other half of a grate pair has the next or previous number.
         for _, id in ipairs({nearest, nearest - 1, nearest + 1}) do
-            consider(id, function(label) return label == 'CRATEG' end, 25)
+            local label = safeCall(function() return mq.TLO.Switch(id).Name() end, '')
+            if tostring(label):upper() == 'CRATEG' then consider(id, 25) end
         end
     end
-    table.sort(candidates, function(a, b) return a.distance < b.distance end)
-    if not candidates[1] then return end
-    mq.cmd('/doortarget id ' .. candidates[1].id)
+    if not closest then return end
+    stuck.triedAt[closest] = now + 10000
+    mq.cmd('/doortarget id ' .. closest)
     mq.cmd('/click left door')
     -- Give it time to swing; clicking again would close it.
     state.grateCheckAt = now + 2500
@@ -10257,6 +10269,7 @@ function pulseBazaarDefense()
 end
 
 function stopHealthWatchMode(message, suppressAutoSit)
+    if state.mythicCrawlQueue then state.mythicCrawlQueue.interrupted = nil end
     state.bazaarDefense = nil
     if state.huntOffMeshUnstick then stopHuntOffMeshUnstick() end
     state.huntOffMeshCandidate, state.huntOffMeshAttempts = nil, 0
@@ -16960,10 +16973,17 @@ function mythicPullHoldReason()
     return hunt and hunt.pullHoldReason or nil
 end
 
+function noteMythicCrawlInterruption(title, reason)
+    local queue = state.mythicCrawlQueue
+    if queue and not queue.paused and title and queue.current == title then
+        queue.interrupted = reason
+    end
+end
+
 function deferMythicCrawl(queue, title, reason)
     queue.retryAfter = queue.retryAfter or {}
     queue.retryAfter[title] = mq.gettime() + 60000
-    queue.current = nil
+    queue.current, queue.interrupted = nil, nil
     queue.status = 'Deferred ' .. title .. ' for 60 seconds. ' .. tostring(reason)
     echoStatus('warn', '%s', queue.status)
 end
@@ -17000,7 +17020,12 @@ function pulseMythicCrawlQueue()
         return
     end
     if state.mythicHunt then
+        queue.interrupted = nil
         queue.status = state.mythicHunt.repeatStatus or ('In progress: ' .. state.mythicHunt.title)
+        return
+    end
+    if queue.current and queue.interrupted then
+        deferMythicCrawl(queue, queue.current, queue.interrupted)
         return
     end
     if queue.current then
@@ -17447,6 +17472,7 @@ function refreshMythicHunt()
     local zoneKey = currentZoneKey()
     if zoneKey and zoneKey ~= hunt.zoneKey then
         stopHealthWatchMode('Mythic Hunt stopped after leaving the crawl zone.')
+        if hunt.kind == 'crawl' then noteMythicCrawlInterruption(hunt.title, 'Left the Crawl instance unexpectedly.') end
         if droidBotNotifyStop then droidBotNotifyStop('left the Mythic Crawl zone') end
         return false
     end
@@ -17973,6 +17999,7 @@ function resetZoneLocalState(zoneKey, reloaded)
     state.huntLastEngageX, state.huntLastEngageY, state.huntLastEngageZ = nil, nil, nil
     state.huntLastEngageTargetId = 0
     state.lockedDoorBlock = nil
+    state.grateStuck, state.necropolisDoors = nil, nil
     state.huntRouteFailures, state.huntRouteFailureZone, state.huntRouteProbe = nil, nil, nil
     state.huntManualSearchNotice = nil
     state.huntLastPullChoice, state.huntBlockedAttacker = nil, nil
@@ -18005,7 +18032,9 @@ function resetZoneLocalState(zoneKey, reloaded)
     local epicArrival = state.epicArrivalZone == zoneKey
     state.epicArrivalZone = nil
     if changed and not epicArrival and config.huntEnabled and (config.huntStopOnZoneChange or state.mythicHunt) then
+        local hunt = state.mythicHunt
         stopHealthWatchMode('Hunt stopped after changing zone or instance.')
+        if hunt and hunt.kind == 'crawl' then noteMythicCrawlInterruption(hunt.title, 'Left the Crawl instance unexpectedly.') end
         if droidBotNotifyStop then droidBotNotifyStop('zone or instance changed') end
     elseif config.huntEnabled then
         mq.cmd('/attack off')
@@ -18485,13 +18514,17 @@ function checkDroidBotDeathHold()
         end
         if returning and (not config.huntEnabled or state.huntPullsPaused
             or (config.ratQuestReturn and config.ratQuestReturn.enabled ~= true)) then returning = nil end
-        local mythicTitle = state.mythicHunt and state.mythicHunt.title
+        local hunt = state.mythicHunt
+        local mythicTitle = hunt and hunt.title
         local checkpoint = state.huntLastKillPosition
         local epicFarm = state.epicFarmActive
         local wasAutomating = config.huntEnabled or config.droidAssistEnabled or config.bagVendorEnabled
         if droidBotLog then droidBotLog('death', 'Character died.', true) end
         stopHealthWatchMode(returning and 'DroidBot paused after death. Checking RatQuest return.'
             or 'DroidBot paused after death. Start a mode again after recovering.')
+        if returning and hunt and hunt.kind == 'crawl' then
+            noteMythicCrawlInterruption(mythicTitle, 'Could not resume the original Crawl after death.')
+        end
         local returnStarted = returning and returning:begin(state.activeZoneKey or currentZoneKey(), mythicTitle, checkpoint, epicFarm)
         if returnStarted and state.dirty then
             state.dirty = not saveConfig()
