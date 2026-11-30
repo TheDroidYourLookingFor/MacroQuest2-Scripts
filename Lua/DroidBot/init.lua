@@ -14588,6 +14588,85 @@ function drawAASpendingTab()
     wrappedText('Queued AAs buy strictly in order: DroidBot saves for the first one, and removes it at its rank limit. With nothing left to buy in the queue, it spends at the fallback threshold in Class, Archetype, General, then Special.')
 end
 
+function drawAboutTab()
+    ImGui.TextUnformatted(APP_TITLE)
+    wrappedText('A MacroQuest Lua script for hunting, group assist, pet management, and AA spending.')
+    wrappedText('On RatQuest, optional modules add Mythic expeditions, Epic 1.0 quests, and waystone tracking.')
+    ImGui.TextDisabled('In-game commands  /droidbot help')
+    ImGui.Spacing()
+    ImGui.Separator()
+    ImGui.Spacing()
+    ImGui.TextUnformatted('Software Updates')
+    if state.scriptUpdater then
+        wrappedText('Automatic checks notify you when an update is available. Restart DroidBot after installing an update.')
+        state.scriptUpdater.draw(mq, ImGui, 'DroidBot')
+    else
+        ImGui.TextDisabled('The updater is unavailable.')
+    end
+end
+
+function drawPresetsTab()
+    wrappedTextColored(0.65, 0.65, 0.65, 1.0,
+        'Save reusable named presets or copy settings from another character on this server. Active modes pause before loading.')
+    state.presetSaveName = settingsInputText('Save preset as', 'preset_save_name', state.presetSaveName or '', 48)
+    local canSavePreset = trim(state.presetSaveName or '') ~= ''
+    if not canSavePreset then ImGui.BeginDisabled() end
+    if ImGui.Button('Save Preset') and canSavePreset then
+        local ok, msg = saveConfigPreset(state.presetSaveName)
+        echoStatus(ok and 'success' or 'warn', '%s', msg)
+        if ok then state.selectedPresetName = trim(state.presetSaveName) end
+    end
+    if not canSavePreset then ImGui.EndDisabled() end
+
+    local presets = listConfigPresets()
+    if #presets > 0 then
+        local selectedPreset = state.selectedPresetName
+        local hasSelected = false
+        for _, p in ipairs(presets) do
+            if p == selectedPreset then hasSelected = true; break end
+        end
+        if not hasSelected then
+            selectedPreset = presets[1]
+            state.selectedPresetName = selectedPreset
+        end
+        ImGui.Spacing()
+        drawDroidBotField('Saved presets')
+        if ImGui.BeginCombo('##preset_select', selectedPreset) then
+            for _, p in ipairs(presets) do
+                local isSel = (p == selectedPreset)
+                if ImGui.Selectable(p, isSel) then
+                    selectedPreset = p
+                    state.selectedPresetName = p
+                end
+                if isSel then ImGui.SetItemDefaultFocus() end
+            end
+            ImGui.EndCombo()
+        end
+        if ImGui.Button('Load Preset') then
+            local ok, msg = loadConfigPreset(selectedPreset)
+            echoStatus(ok and 'success' or 'warn', '%s', msg)
+        end
+        ImGui.SameLine()
+        if ImGui.Button('Delete Preset') then
+            local ok, msg = deleteConfigPreset(selectedPreset)
+            echoStatus(ok and 'success' or 'warn', '%s', msg)
+            if ok then state.selectedPresetName = nil end
+        end
+    else
+        ImGui.TextDisabled('No named presets saved yet.')
+    end
+
+    ImGui.Separator()
+    state.importCharacterName = settingsInputText('Copy from character name', 'import_char_name', state.importCharacterName or '', 48)
+    local canImportChar = trim(state.importCharacterName or '') ~= ''
+    if not canImportChar then ImGui.BeginDisabled() end
+    if ImGui.Button('Copy Character Profile') and canImportChar then
+        local ok, msg = importCharacterProfile(state.importCharacterName)
+        echoStatus(ok and 'success' or 'warn', '%s', msg)
+    end
+    if not canImportChar then ImGui.EndDisabled() end
+end
+
 function drawSettingsTab()
     if (DROID_RATQUEST_RETURN or DROID_EPIC_FARM or DROID_WAYSTONES) and collapsible('RatQuest Modules') then
         drawDroidBotRatQuestModules()
@@ -14608,12 +14687,6 @@ function drawSettingsTab()
         config.ratQuestCastWhileMoving = track(ImGui.Checkbox('Allow casting while moving (RatQuest)', config.ratQuestCastWhileMoving), config.ratQuestCastWhileMoving)
         config.checkIntervalMs = track(ImGui.SliderInt('Scan rate (ms)', config.checkIntervalMs, 100, 2000), config.checkIntervalMs)
         config.castTimeoutMs   = track(ImGui.SliderInt('Cast timeout (ms)', config.castTimeoutMs, 5000, 60000), config.castTimeoutMs)
-    end
-
-    if state.scriptUpdater and collapsible('Software Updates', true) then
-        ImGui.TextDisabled('Installed version: ' .. APP_VERSION)
-        wrappedText('Automatic checks only notify you. After installing an update, restart DroidBot.')
-        state.scriptUpdater.draw(mq, ImGui, 'DroidBot')
     end
 
     if collapsible('Session Log & Stop Alerts') then
@@ -14669,68 +14742,6 @@ function drawSettingsTab()
         config.rgToggleCmd = track(settingsInputText('RGMercs toggle cmd', 'rg_toggle_cmd', config.rgToggleCmd, 64), config.rgToggleCmd)
         if not config.rgPauseEnabled then ImGui.EndDisabled() end
         wrappedTextColored(0.65, 0.65, 0.65, 1.0, 'Ignored while Hunting is enabled; hunting mode does not pause/resume RGMercs.')
-    end
-
-    if collapsible('Profiles & Presets', false) then
-        wrappedTextColored(0.65, 0.65, 0.65, 1.0,
-            'Save reusable named presets or copy settings from another character on this server. Active modes pause before loading.')
-        state.presetSaveName = settingsInputText('Save preset as', 'preset_save_name', state.presetSaveName or '', 48)
-        local canSavePreset = trim(state.presetSaveName or '') ~= ''
-        if not canSavePreset then ImGui.BeginDisabled() end
-        if ImGui.Button('Save Preset') and canSavePreset then
-            local ok, msg = saveConfigPreset(state.presetSaveName)
-            echoStatus(ok and 'success' or 'warn', '%s', msg)
-            if ok then state.selectedPresetName = trim(state.presetSaveName) end
-        end
-        if not canSavePreset then ImGui.EndDisabled() end
-
-        local presets = listConfigPresets()
-        if #presets > 0 then
-            local selectedPreset = state.selectedPresetName
-            local hasSelected = false
-            for _, p in ipairs(presets) do
-                if p == selectedPreset then hasSelected = true; break end
-            end
-            if not hasSelected then
-                selectedPreset = presets[1]
-                state.selectedPresetName = selectedPreset
-            end
-            ImGui.Spacing()
-            drawDroidBotField('Saved presets')
-            if ImGui.BeginCombo('##preset_select', selectedPreset) then
-                for _, p in ipairs(presets) do
-                    local isSel = (p == selectedPreset)
-                    if ImGui.Selectable(p, isSel) then
-                        selectedPreset = p
-                        state.selectedPresetName = p
-                    end
-                    if isSel then ImGui.SetItemDefaultFocus() end
-                end
-                ImGui.EndCombo()
-            end
-            if ImGui.Button('Load Preset') then
-                local ok, msg = loadConfigPreset(selectedPreset)
-                echoStatus(ok and 'success' or 'warn', '%s', msg)
-            end
-            ImGui.SameLine()
-            if ImGui.Button('Delete Preset') then
-                local ok, msg = deleteConfigPreset(selectedPreset)
-                echoStatus(ok and 'success' or 'warn', '%s', msg)
-                if ok then state.selectedPresetName = nil end
-            end
-        else
-            ImGui.TextDisabled('No named presets saved yet.')
-        end
-
-        ImGui.Separator()
-        state.importCharacterName = settingsInputText('Copy from character name', 'import_char_name', state.importCharacterName or '', 48)
-        local canImportChar = trim(state.importCharacterName or '') ~= ''
-        if not canImportChar then ImGui.BeginDisabled() end
-        if ImGui.Button('Copy Character Profile') and canImportChar then
-            local ok, msg = importCharacterProfile(state.importCharacterName)
-            echoStatus(ok and 'success' or 'warn', '%s', msg)
-        end
-        if not canImportChar then ImGui.EndDisabled() end
     end
 
     ImGui.Spacing()
@@ -15216,23 +15227,23 @@ function drawHealthWatchTabs(spells, busy)
                 {label = 'Action queue', draw = drawDroidBotActionQueue},
             })
         end },
-        { label = 'AA Spending', draw = drawAASpendingTab },
+        { label = 'AA', draw = drawAASpendingTab },
+        { label = 'Presets', draw = drawPresetsTab },
         { label = 'Settings',  draw = drawSettingsTab },
+        { label = 'About', draw = drawAboutTab },
     }
+    local firstModule = #pages + 1
     if DROID_RATQUEST_RETURN or state.mythicHunt then
-        for index, page in ipairs(pages) do
-            if page.label == 'Hunt' then
-                table.insert(pages, index + 1, {label = 'Mythics', draw = function() drawMythicHuntPanel(busy) end})
-                break
-            end
-        end
+        pages[#pages + 1] = { label = 'Mythics', draw = function() drawMythicHuntPanel(busy) end }
     end
     if DROID_EPIC_FARM and config.ratQuestEpicEnabled then
-        pages[#pages + 1] = { label = 'Epic Farm', draw = drawDroidBotEpicFarm }
+        pages[#pages + 1] = { label = 'Epics', draw = drawDroidBotEpicFarm }
     end
     if DROID_WAYSTONES and config.ratQuestWaystonesEnabled then
         pages[#pages + 1] = { label = 'Waystones', draw = drawDroidBotWaystones }
     end
+    if state.uiPages and state.uiPages.workspace == 'AA Spending' then state.uiPages.workspace = 'AA' end
+    if state.uiPages and state.uiPages.workspace == 'Epic Farm' then state.uiPages.workspace = 'Epics' end
     local selected = droidBotPageChoice('workspace', pages)
     local width = ImGui.GetContentRegionAvail()
     if width >= 540 then
@@ -15244,7 +15255,12 @@ function drawHealthWatchTabs(spells, busy)
         if ImGui.BeginChild('##workspace_nav', navWidth, 0, true) then
             ImGui.PushStyleVar(ImGuiStyleVar.ButtonTextAlign, 0.15, 0.5)
             local itemHeight = ImGui.GetFontSize() + 12
-            for _, page in ipairs(pages) do
+            for index, page in ipairs(pages) do
+                if index == firstModule then
+                    ImGui.Spacing()
+                    ImGui.Separator()
+                    ImGui.Spacing()
+                end
                 if drawDroidBotNavButton(page.label, page == selected, -1, itemHeight, true) then
                     selected = page
                     state.uiPages.workspace = page.label
@@ -18009,7 +18025,7 @@ function loadRatQuestReturn()
                 echoStatus('warn', 'RatQuest Epic shortcuts unavailable: %s', tostring(shortcuts))
             end
         end
-        DROID_EPIC_FARM = epic.new(mq, routes, function() return config end, loadEpicTravelNetwork(),
+        DROID_EPIC_FARM = epic.new(mq, routes, function() return config end, loadEpicTravelNetwork,
             function(message) echoStatus('warn', '%s', message) end)
     else
         echoStatus('warn', 'Epic Farm could not load: %s', tostring(epic))

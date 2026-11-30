@@ -285,7 +285,7 @@ local function isNightHour(hour)
     return hour >= 20 or hour < 6
 end
 
-function Farm.new(mq, routes, settings, network, warn)
+function Farm.new(mq, routes, settings, travelNetwork, warn)
     local server = tostring(read(function() return mq.TLO.EverQuest.Server() end) or ''):lower()
     if server:find('ratquest', 1, true) then
         local serverRoutes = {}
@@ -756,6 +756,9 @@ function Farm.new(mq, routes, settings, network, warn)
         local names = {}
         for index = 2, #location do names[#names + 1] = location[index] end
         local destination = {continent = location[1], names = names, arrived = function() return self:inZone(step[1]) end}
+        -- The map graph is only needed when planning travel to another zone.
+        local network = travelNetwork
+        if type(network) == 'function' then network = network() end
         local goal = network and (zoneAliases[step[1]] or network.lookup(step[1]))
         if goal then
             local hops = network.planner.hopsTo(network.exits, goal, {}, network.enabled)

@@ -128,7 +128,7 @@ package.loaded.ImGui = setmetatable({
     BeginTabItem = function() return true end,
     Checkbox = function(_, value) return value end,
     InputTextWithHint = function(_, _, value) return value end,
-    GetContentRegionAvail = function() return 400 end,
+    GetContentRegionAvail = function() return 400, 160 end,
     GetCursorPosY = function() return 385 end,
     GetWindowWidth = function() return 390 end,
     GetTextLineHeightWithSpacing = function() return 16 end,
@@ -143,7 +143,7 @@ package.loaded.ImGui = setmetatable({
     TextWrapped = function(text) if text == 'West Commonlands' then nextStop = text end end,
     PushStyleColor = push, PushStyleVar = push, PopStyleColor = pop, PopStyleVar = pop,
 }, {__index = function() return noOp end})
-ImGuiStyleVar, ImGuiCol = {}, {}
+ImGuiStyleVar, ImGuiCol, ImGuiWindowFlags = {}, {}, {NoScrollbar = 8}
 ImGuiTableColumnFlags = {WidthStretch = 1, WidthFixed = 2}
 ImVec2, ImVec4 = function(...) return {...} end, function(...) return {...} end
 ImGuiCond = {FirstUseEver = 1, Appearing = 8}
@@ -195,9 +195,16 @@ ui.Button = function(label)
     return (delayCount == 1 and label == 'Browse zones###gpsBrowse')
         or (delayCount == 4 and label == 'Hide zone list###gpsBrowse')
 end
-ui.GetContentRegionAvail = function() return delayCount == 2 and 342 or 360 end
-ui.BeginChild = function(label, _, height)
-    if label == '##gpsBody' then bodyHeights[delayCount] = height end
+local destinationHeights = {}
+ui.GetContentRegionAvail = function()
+    return delayCount == 2 and 342 or 360, delayCount == 2 and 100 or 180
+end
+ui.BeginChild = function(label, _, height, _, flags)
+    if label == '##gpsBody' then
+        assert(flags == ImGuiWindowFlags.NoScrollbar)
+        bodyHeights[delayCount] = height
+    end
+    if label == '##localDestinations' then destinationHeights[delayCount] = height end
     if label == '##results' then rendered[delayCount] = true end
     if label == '##overview' then
         assert(height == 109, 'A scrollbar must not change the overview height')
@@ -214,8 +221,9 @@ end
 dofile('GPS/init.lua')
 assert(selectedRowRendered and rendered[1] and rendered[2] and rendered[3] and not rendered[4] and depth == 0)
 assert(#sizes == 0, 'Toggling the zone list must not force the dashboard to resize')
+assert(destinationHeights[1] == 180 and destinationHeights[2] == 100 and destinationHeights[3] == 180, table.concat(destinationHeights, ","))
 for frame = 1, 4 do
-    assert(bodyHeights[frame] == -26, 'Reserve the same footer space with the zone list open or closed')
+    assert(bodyHeights[frame] == (frame == 1 and -26 or -44), 'Reserve footer space for the status text')
 end
 delayCount, uiOpen = 0, true
 local settingsFrames = 0
