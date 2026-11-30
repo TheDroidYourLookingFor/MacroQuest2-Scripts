@@ -59,7 +59,7 @@ function isDroidBotFeigning()
 end
 
 APP_NAME = 'Droid Bot'
-APP_VERSION = '0.6.29'
+APP_VERSION = '0.6.30'
 APP_TITLE = APP_NAME .. ' v' .. APP_VERSION
 APP_ECHO_PREFIX = '[' .. APP_NAME .. ']'
 
@@ -15860,7 +15860,7 @@ function beginMythicSiegeLaunch(profileKey, kind)
     local profile = mythicBossProfiles(kind)[profileKey]
     if not profile then echoStatus('warn', 'That Mythic profile is not loaded.'); return false end
     local blocked = mythicSiegeLaunchBlock(kind)
-    if blocked then echoStatus('warn', '%s', blocked); return false end
+    if blocked then echoStatus('warn', '%s', blocked); return false, blocked, true end
 
     local launch = {kind = kind, profileKey = profileKey, profile = profile, phase = 'echo',
         status = 'Finding Echo of the Past.', nextHail = 0, deadline = mq.gettime() + 1800000}
@@ -15891,7 +15891,7 @@ function beginMythicSiegeLaunch(profileKey, kind)
     if command:sub(1, 1) ~= '/' or command:find('[%c]') then command = '/alt activate 331' end
     local usesBazaarAA = command:lower():match('^/alt%s+act%s+331$')
         or command:lower():match('^/alt%s+activate%s+331$')
-    local started, travelReason = DROID_RATQUEST_RETURN:beginTravel(destination, function(arrived, message)
+    local started, travelReason, waiting = DROID_RATQUEST_RETURN:beginTravel(destination, function(arrived, message)
         if state.mythicLaunch ~= launch then return end
         if arrived then
             if mq.flushevents then mq.flushevents('DroidMythicSiegeOffer') end
@@ -15909,6 +15909,10 @@ function beginMythicSiegeLaunch(profileKey, kind)
         state.bagVendorLastAAUse = os.time()
     end or nil)
     if not started then
+        if waiting then
+            state.mythicLaunch = nil
+            return false, travelReason, true
+        end
         launch.retryable = true
         launch.phase, launch.status = 'error', travelReason or 'Could not begin travel.'
         return false
@@ -16282,18 +16286,29 @@ function pulseMythicSiegeQueue()
         end
     end
 
+    queue.retryAfter = queue.retryAfter or {}
+    local function tryLaunch(key, profile, adopting)
+        queue.currentKey = key
+        queue.status = (adopting and 'Adopting active instance: ' or 'Starting ') .. profile.name .. '.'
+        local started, reason, waiting = beginMythicSiegeLaunch(key, queue.kind)
+        if started then return end
+        local launch = state.mythicLaunch
+        if launch and launch.profileKey == key and launch.phase == 'error' then
+            reason = reason or launch.status
+            state.mythicLaunch = nil
+        end
+        queue.currentKey = nil
+        queue.retryAfter[key] = now + (waiting and 10000 or 60000)
+        queue.status = reason or ('Could not ' .. (adopting and 'adopt ' or 'start ') .. profile.name .. '.')
+        if not waiting then echoStatus('warn', 'Deferred %s for 60 seconds. %s', profile.name, queue.status) end
+    end
+
     local zKey = currentZoneKey and currentZoneKey() or nil
     if zKey and not tostring(zKey):match(':0$') then
         for _, key in ipairs(queue.order) do
             local profile = profiles[key]
             if profile and mythicProfileInZone(profile) and not queue.completed[key] then
-                queue.currentKey = key
-                queue.status = 'Adopting active instance: ' .. profile.name .. '.'
-                if not beginMythicSiegeLaunch(key, queue.kind) then
-                    queue.currentKey = nil
-                    queue.paused = true
-                    queue.status = 'Queue paused: could not adopt ' .. profile.name .. '.'
-                end
+                if now >= (queue.retryAfter[key] or 0) then tryLaunch(key, profile, true) end
                 return
             end
         end
@@ -16302,15 +16317,8 @@ function pulseMythicSiegeQueue()
     for _, key in ipairs(queue.order) do
         local profile = profiles[key]
         local remaining = mythicSiegeLockoutSeconds(profile)
-        if not queue.completed[key] and remaining <= 0 then
-            queue.currentKey = key
-            queue.status = 'Starting ' .. profile.name .. '.'
-            local ok = beginMythicSiegeLaunch(key, queue.kind)
-            if not ok then
-                queue.currentKey = nil
-                queue.paused = true
-                queue.status = 'Queue paused: could not start ' .. profile.name .. '.'
-            end
+        if not queue.completed[key] and remaining <= 0 and now >= (queue.retryAfter[key] or 0) then
+            tryLaunch(key, profile, false)
             return
         end
     end
@@ -16730,8 +16738,8 @@ function pulseMythicOvernightPipeline()
                 pipe.status = string.format('Stage %d (%ss): Queued %s.',
                     nextKind == 'siege' and 2 or 3, nextKind == 'siege' and 'Siege' or 'Trial', nextProfile.name)
             else
-                pipe.paused = true
-                pipe.status = 'Pipeline paused: could not start ' .. nextProfile.name .. '.'
+                pipe.nextCheck = now + 10000
+                pipe.status = 'Waiting to start the queue for ' .. nextProfile.name .. '.'
             end
         else
             pipe.stage = nextKind
