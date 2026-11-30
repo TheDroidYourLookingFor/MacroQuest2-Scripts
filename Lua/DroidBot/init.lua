@@ -58,7 +58,7 @@ function isDroidBotFeigning()
 end
 
 APP_NAME = 'Droid Bot'
-APP_VERSION = '0.6.24'
+APP_VERSION = '0.6.25'
 APP_TITLE = APP_NAME .. ' v' .. APP_VERSION
 APP_ECHO_PREFIX = '[' .. APP_NAME .. ']'
 
@@ -14202,6 +14202,378 @@ function pulseDroidBotEpicFarm()
     end
 end
 
+local AA_CATEGORIES = {'General', 'Archetype', 'Class', 'Special'}
+local AA_FALLBACK_ORDER = {3, 2, 1, 4}
+
+function readAASpendingCatalog(window)
+    local catalog, hasRows = {}, false
+    for index in ipairs(AA_CATEGORIES) do
+        local list = window.Child('List' .. index)
+        local count = tonumber(safeCall(function() return list.Items() end, nil)) or 0
+        local rows = {}
+        for row = 1, count do
+            local function cell(column)
+                return safeCall(function() return list.List(row .. ',' .. column)() end, nil)
+            end
+            local title = cell(1)
+            if type(title) == 'string' and title ~= '' and title ~= 'NULL' then
+                rows[#rows + 1] = {title = title, rank = cell(2), cost = tonumber(cell(3)), category = cell(4), tab = index, row = row}
+                hasRows = true
+            end
+        end
+        catalog[index] = rows
+    end
+    return catalog, hasRows
+end
+
+-- Current and max rank. The AA window list can lag behind purchases, so the
+-- higher of its rank and the character's own rank wins.
+function aaRank(row)
+    local rank, maxRank = tostring(row.rank):match('^%s*(%d+)%s*/%s*(%d+)')
+    rank, maxRank = tonumber(rank), tonumber(maxRank)
+    local owned = tonumber(safeCall(function() return mq.TLO.Me.AltAbility(row.title).Rank() end, nil))
+    if owned and (not rank or owned > rank) then rank = owned end
+    return rank, maxRank
+end
+
+local function aaReached(row, target)
+    local rank, maxRank = aaRank(row)
+    if not rank then return false end
+    if target and rank >= target then return true end
+    return maxRank ~= nil and rank >= maxRank
+end
+
+local function aaRowsByTitle(catalog)
+    local byTitle = {}
+    for _, index in ipairs(AA_FALLBACK_ORDER) do
+        for _, row in ipairs(catalog[index] or {}) do
+            byTitle[row.title] = byTitle[row.title] or row
+        end
+    end
+    return byTitle
+end
+
+-- Drops queued abilities that reached their limit. The limit itself is kept so
+-- fallback spending does not go past it.
+function pruneAASpendOrder(catalog, order, targets)
+    local byTitle, removed = aaRowsByTitle(catalog), {}
+    for index = #order, 1, -1 do
+        local row = byTitle[order[index]]
+        if row and aaReached(row, targets[row.title]) then
+            removed[#removed + 1] = table.remove(order, index)
+        end
+    end
+    return removed
+end
+
+-- The queue is strict: nothing else is bought while its first open entry has to
+-- wait. Only an ability the game will not train at all is passed over.
+function findTrainableAA(catalog, banked, rejected, order, allowFallback, targets)
+    targets = targets or {}
+    local byTitle = aaRowsByTitle(catalog)
+
+    local function affordable(row)
+        if not row or rejected[row.title] or not row.cost or row.cost <= 0 or row.cost > banked then return end
+        return not aaReached(row, targets[row.title])
+    end
+
+    local checked = {}
+    for _, title in ipairs(order) do
+        local row = byTitle[title]
+        if row and rejected[title] ~= 'unavailable' and not aaReached(row, targets[title])
+            and row.cost and row.cost > 0 then
+            if affordable(row) then return row end
+            return nil, row
+        end
+        checked[title] = true
+    end
+    if not allowFallback then return end
+    for _, index in ipairs(AA_FALLBACK_ORDER) do
+        for _, row in ipairs(catalog[index]) do
+            if not checked[row.title] and affordable(row) then return row end
+        end
+    end
+end
+
+function pulseAASpendingCatalog(now)
+    local request = state.aaCatalogRequest
+    if not request or now < (request.readAt or 0) then return end
+    local window = mq.TLO.Window('AAWindow')
+    local catalog, hasRows = readAASpendingCatalog(window)
+    if not hasRows and request.open and not request.opened
+        and safeCall(function() return window.Open() end, false) ~= true then
+        request.opened, request.readAt = true, now + 750
+        mq.cmd('/windowstate AAWindow open')
+        return
+    end
+    if request.opened then mq.cmd('/windowstate AAWindow close') end
+    state.aaCatalogRequest = nil
+    if hasRows then state.aaCatalog = catalog end
+    state.aaCatalogStatus = not hasRows and 'AA list unavailable. Open the in-game AA window and refresh.' or nil
+end
+
+function pulseAutoAASpend(now)
+    if state.configLoaded then pulseAASpendingCatalog(now) end
+    if state.aaCatalogRequest then return end
+    if not state.configLoaded or not config.autoAASpend then
+        if state.aaSpending and state.aaSpending.openedWindow then mq.cmd('/windowstate AAWindow close') end
+        state.aaSpending = nil
+        return
+    end
+    local spend = state.aaSpending
+    if not spend then
+        spend = {nextCheck = 0, status = 'Watching your banked AA points.', rejected = {}}
+        state.aaSpending = spend
+    end
+    if now < spend.nextCheck then return end
+    spend.nextCheck = now + 1000
+
+    local me = mq.TLO.Me
+    local banked = tonumber(safeCall(function() return me.AAPoints() end, nil))
+    if not banked then return end
+    local threshold = math.max(1, math.min(199, tonumber(config.aaSpendThreshold) or 175))
+    local spent = tonumber(safeCall(function() return me.AAPointsSpent() end, nil))
+    if spend.pending then
+        local previous = spend.pending
+        spend.pending = nil
+        if (spent and previous.spent and spent > previous.spent) or banked < previous.banked then
+            spend.status = 'AA purchase confirmed.'
+            if state.aaCatalog then state.aaCatalogRequest = {} end
+            spend.rejected = {}
+        else
+            spend.rejected[previous.title] = true
+        end
+    end
+    config.aaSpendOrder, config.aaSpendTargets = config.aaSpendOrder or {}, config.aaSpendTargets or {}
+    local order = config.aaSpendOrder
+    local function prune(catalog)
+        for _, title in ipairs(pruneAASpendOrder(catalog, order, config.aaSpendTargets)) do
+            echoStatus('success', '%s reached its spend limit. Removed from the queue.', title)
+            markConfigDirty()
+        end
+    end
+    if state.aaCatalog then prune(state.aaCatalog) end
+    local allowFallback = banked >= threshold
+    if not allowFallback and (#order == 0 or banked <= 0) then
+        if spend.openedWindow then mq.cmd('/windowstate AAWindow close'); spend.openedWindow = nil end
+        spend.rejected = {}
+        spend.status = string.format('%d AA banked. Fallback spending starts at %d.', banked, threshold)
+        return
+    end
+    local window = mq.TLO.Window('AAWindow')
+    local catalog, foundRows = readAASpendingCatalog(window)
+    if foundRows then state.aaCatalog = catalog; prune(catalog) end
+    local candidate, saving = findTrainableAA(catalog, banked, spend.rejected, order, allowFallback,
+        config.aaSpendTargets)
+    local windowOpen = safeCall(function() return window.Open() end, false) == true
+    if (candidate or not foundRows) and not windowOpen and not spend.openedWindow then
+        spend.openedWindow = true
+        spend.status = 'Opening the in-game AA window.'
+        mq.cmd('/windowstate AAWindow open')
+        return
+    end
+    if not candidate or not windowOpen then
+        if spend.openedWindow then mq.cmd('/windowstate AAWindow close'); spend.openedWindow = nil end
+        if foundRows and not candidate and saving and not spend.rejected[saving.title] then
+            spend.status = string.format('Saving for %s (%d of %d AA).', saving.title, banked, saving.cost)
+            spend.rejected = {}
+            return
+        end
+        if foundRows and not candidate and not allowFallback and next(spend.rejected) == nil then
+            spend.status = 'Waiting for an affordable queued AA.'
+            return
+        end
+        spend.status = candidate and 'Could not open the in-game AA window. Retrying in 60 seconds.'
+            or foundRows and 'No eligible AA purchase found. Retrying in 60 seconds.'
+            or 'Could not read the AA list. Retrying in 60 seconds.'
+        spend.nextCheck = now + 60000
+        spend.rejected = {}
+        echoStatus('warn', '%s', spend.status)
+        return
+    end
+
+    local tabs = window.Child('Subwindows')
+    if tonumber(safeCall(function() return tabs.CurrentTabIndex() end, nil)) ~= candidate.tab then
+        safeCall(function() tabs.SetCurrentTab(tostring(candidate.tab))() end, nil)
+        if tonumber(safeCall(function() return tabs.CurrentTabIndex() end, nil)) ~= candidate.tab then
+            spend.rejected[candidate.title] = true
+        end
+        return
+    end
+    local list = window.Child('List' .. candidate.tab)
+    if tonumber(safeCall(function() return list.SelectedIndex() end, nil)) ~= candidate.row then
+        local selection = candidate.tab .. ':' .. candidate.row .. ':' .. candidate.title
+        if spend.requestedSelection == selection then
+            spend.rejected[candidate.title] = true
+            spend.requestedSelection = nil
+        else
+            spend.requestedSelection = selection
+            mq.cmdf('/notify AAWindow List%d listselect %d', candidate.tab, candidate.row)
+        end
+        return
+    end
+    spend.requestedSelection = nil
+    if safeCall(function() return list.List(candidate.row .. ',1')() end, nil) ~= candidate.title then return end
+    if safeCall(function() return window.Child('TrainButton').Enabled() end, false) ~= true then
+        spend.rejected[candidate.title] = 'unavailable'
+        spend.status = candidate.title .. ' is unavailable to train.'
+        return
+    end
+    local trainAll = window.Child('TrainAllButton')
+    if safeCall(function() return trainAll.Checked() end, false) == true then
+        mq.cmd('/notify AAWindow TrainAllButton leftmouseup')
+        return
+    end
+    if safeCall(function() return mq.TLO.Window('ConfirmationDialogBox').Open() end, false) == true then
+        spend.status = 'Waiting for the open confirmation dialog.'
+        return
+    end
+
+    spend.pending = {banked = banked, spent = spent, title = candidate.title}
+    spend.nextCheck = now + 3000
+    spend.status = 'Confirming purchase of ' .. candidate.title .. '.'
+    mq.cmd('/notify AAWindow TrainButton leftmouseup')
+end
+
+function drawAASpendingTable(rows)
+    if not rows or #rows == 0 then
+        ImGui.TextDisabled('No abilities listed.')
+        return
+    end
+    local flags = ImGuiTableFlags.RowBg + ImGuiTableFlags.ScrollY + ImGuiTableFlags.BordersInnerH
+    if not ImGui.BeginTable('##aaAbilities', 4, flags, 0, 205) then return end
+    ImGui.TableSetupColumn('Ability', ImGuiTableColumnFlags.WidthStretch)
+    ImGui.TableSetupColumn('Rank', ImGuiTableColumnFlags.WidthFixed, ImGui.GetFontSize() * 3)
+    ImGui.TableSetupColumn('Cost', ImGuiTableColumnFlags.WidthFixed, ImGui.GetFontSize() * 2.5)
+    ImGui.TableSetupColumn('Category', ImGuiTableColumnFlags.WidthStretch)
+    ImGui.TableSetupScrollFreeze(0, 1)
+    ImGui.TableHeadersRow()
+    for index, row in ipairs(rows) do
+        ImGui.TableNextRow()
+        ImGui.TableSetColumnIndex(0)
+        ImGui.PushID(index)
+        if ImGui.Selectable(row.title, state.selectedSpendAA == row.title) then
+            state.selectedSpendAA = row.title
+        end
+        ImGui.PopID()
+        ImGui.TableSetColumnIndex(1)
+        ImGui.TextUnformatted(tostring(row.rank or ''))
+        ImGui.TableSetColumnIndex(2)
+        ImGui.TextUnformatted(tostring(row.cost or ''))
+        ImGui.TableSetColumnIndex(3)
+        ImGui.TextUnformatted(tostring(row.category or ''))
+    end
+    ImGui.EndTable()
+end
+
+local function aaSpendOrderContains(order, title)
+    for _, entry in ipairs(order) do
+        if entry == title then return true end
+    end
+    return false
+end
+
+function drawAASpendingOrder()
+    local order = config.aaSpendOrder
+    ImGui.TextUnformatted('Spend order')
+    local selected = state.selectedSpendAA
+    if selected and not aaSpendOrderContains(order, selected) and ImGui.Button('Add ' .. selected) then
+        order[#order + 1] = selected
+        config.aaSpendTargets[selected] = nil
+        markConfigDirty()
+        if state.aaSpending and not state.aaSpending.pending then state.aaSpending.nextCheck = 0 end
+    end
+    if #order == 0 then ImGui.TextDisabled('Select an ability above to put it first.'); return end
+    local targets = config.aaSpendTargets
+    local byTitle = aaRowsByTitle(state.aaCatalog or {})
+    local height = math.min(5, #order) * (ImGui.GetFrameHeightWithSpacing() + 4) + 6
+        + ImGui.GetFrameHeightWithSpacing()
+    local flags = ImGuiTableFlags.RowBg + ImGuiTableFlags.ScrollY
+    if not ImGui.BeginTable('##aaSpendOrder', 4, flags, 0, height) then return end
+    local buttonWidth = ImGui.GetFrameHeight()
+    ImGui.TableSetupColumn('Ability', ImGuiTableColumnFlags.WidthStretch)
+    ImGui.TableSetupColumn('Buy up to rank', ImGuiTableColumnFlags.WidthFixed, ImGui.GetFontSize() * 8)
+    ImGui.TableSetupColumn('Order', ImGuiTableColumnFlags.WidthFixed, buttonWidth * 2 + 8)
+    ImGui.TableSetupColumn('##remove', ImGuiTableColumnFlags.WidthFixed, buttonWidth)
+    ImGui.TableHeadersRow()
+    for index, title in ipairs(order) do
+        ImGui.PushID(index)
+        ImGui.TableNextRow()
+        ImGui.TableSetColumnIndex(0)
+        ImGui.AlignTextToFramePadding()
+        ImGui.TextWrapped(title)
+        ImGui.TableSetColumnIndex(1)
+        local rank, maxRank
+        if byTitle[title] then rank, maxRank = aaRank(byTitle[title]) end
+        if maxRank then
+            local current = math.min(targets[title] or maxRank, maxRank)
+            ImGui.SetNextItemWidth(ImGui.GetFontSize() * 8)
+            local value = tonumber((ImGui.InputInt('##target', current, 1, 5))) or current
+            value = math.max(math.min((rank or 0) + 1, maxRank), math.min(maxRank, math.floor(value)))
+            if value ~= current then
+                targets[title] = value < maxRank and value or nil
+                markConfigDirty()
+                if state.aaSpending and not state.aaSpending.pending then state.aaSpending.nextCheck = 0 end
+            end
+        else
+            ImGui.TextDisabled('Max')
+        end
+        ImGui.TableSetColumnIndex(2)
+        local move
+        ImGui.BeginDisabled(index == 1)
+        if ImGui.ArrowButton('##up', ImGuiDir.Up) then move = index - 1 end
+        ImGui.EndDisabled()
+        ImGui.SameLine(0, 4)
+        ImGui.BeginDisabled(index == #order)
+        if ImGui.ArrowButton('##down', ImGuiDir.Down) then move = index + 1 end
+        ImGui.EndDisabled()
+        ImGui.TableSetColumnIndex(3)
+        ImGui.PushStyleColor(ImGuiCol.Text, 1, 0.36, 0.36, 1)
+        local remove = ImGui.Button('X##remove', ImVec2(buttonWidth, 0))
+        ImGui.PopStyleColor()
+        ImGui.PopID()
+        if move or remove then
+            if remove then targets[table.remove(order, index)] = nil else order[index], order[move] = order[move], order[index] end
+            markConfigDirty()
+            if state.aaSpending and not state.aaSpending.pending then state.aaSpending.nextCheck = 0 end
+            break
+        end
+    end
+    ImGui.EndTable()
+end
+
+function drawAASpendingTab()
+    if not state.aaCatalog and not state.aaCatalogStatus and not state.aaCatalogRequest then
+        state.aaCatalogRequest = {open = true}
+    end
+    config.aaSpendOrder, config.aaSpendTargets = config.aaSpendOrder or {}, config.aaSpendTargets or {}
+    local banked = getAAPointsForMetrics()
+    ImGui.TextUnformatted(string.format('Banked AA  %s', tostring(banked or '--')))
+    ImGui.SameLine()
+    if ImGui.Button('Refresh abilities') and not state.aaCatalogRequest then
+        state.aaCatalogRequest = {open = true}
+    end
+    config.autoAASpend = track(ImGui.Checkbox('Automatically spend AA points', config.autoAASpend), config.autoAASpend)
+    config.aaSpendThreshold = track(settingsSliderInt('Fallback threshold', 'aaspendingthreshold',
+        config.aaSpendThreshold, 1, 199), config.aaSpendThreshold)
+    if state.aaCatalogRequest then
+        ImGui.TextDisabled('Reading abilities...')
+    elseif state.aaCatalogStatus then
+        wrappedText(state.aaCatalogStatus)
+    end
+    if state.aaSpending then wrappedText(state.aaSpending.status) end
+
+    local pages = {}
+    for index, label in ipairs(AA_CATEGORIES) do
+        pages[index] = {label = label, draw = function()
+            drawAASpendingTable(state.aaCatalog and state.aaCatalog[index])
+        end}
+    end
+    drawDroidBotSection('aa_spending', pages)
+    drawAASpendingOrder()
+    wrappedText('Queued AAs buy strictly in order: DroidBot saves for the first one, and removes it at its rank limit. With nothing left to buy in the queue, it spends at the fallback threshold in Class, Archetype, General, then Special.')
+end
+
 function drawSettingsTab()
     if (DROID_RATQUEST_RETURN or DROID_EPIC_FARM or DROID_WAYSTONES) and collapsible('RatQuest Modules') then
         drawDroidBotRatQuestModules()
@@ -14830,6 +15202,7 @@ function drawHealthWatchTabs(spells, busy)
                 {label = 'Action queue', draw = drawDroidBotActionQueue},
             })
         end },
+        { label = 'AA Spending', draw = drawAASpendingTab },
         { label = 'Settings',  draw = drawSettingsTab },
     }
     if DROID_RATQUEST_RETURN or state.mythicHunt then
@@ -17916,6 +18289,7 @@ local loopOk, loopError = xpcall(function()
             handleHuntEnabledSideEffects()
             syncMQ2MeleeForHunt()
             updateProgressMetrics(false)
+            pulseAutoAASpend(now)
             if now - (state.lastSelfHealScan or 0) >= 100 then
                 state.lastSelfHealScan = now
                 local hp = tonumber(mq.TLO.Me.PctHPs()) or 0

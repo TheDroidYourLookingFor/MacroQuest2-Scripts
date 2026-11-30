@@ -49,3 +49,4 @@ Lua/DroidBot/EPIC_ROUTES.md
 Lua/DroidBot/.luacheckrc
 Lua/GPS/.luacheckrc
 /Lua/WaystoneHunter/tests
+/Lua/GPS/tests

@@ -41,6 +41,7 @@ end
 
 function Return.new(mq, options)
     local self = {status = 'Ready.'}
+    local waypointCatalog
     local function window(name)
         return mq.TLO.Window(name)
     end
@@ -301,10 +302,56 @@ function Return.new(mq, options)
         return string.format('%d:%s:%s', n, tostring(rowText(waypoints, 1) or ''), tostring(rowText(waypoints, n) or ''))
     end
 
+    local function rankWaypointCatalog(trip, catalog)
+        local travel = trip.travel
+        local current = read(function() return mq.TLO.Zone.ShortName() end)
+        local candidates = {}
+        for _, entry in ipairs(catalog) do
+            local short, hops = travel.rank(entry.label)
+            if hops and short ~= current then
+                candidates[#candidates + 1] = {
+                    continent = entry.continent, continentLabel = entry.continentLabel,
+                    row = entry.row, label = entry.label, hops = hops,
+                }
+            end
+        end
+        table.sort(candidates, function(a, b)
+            if a.hops ~= b.hops then return a.hops < b.hops end
+            if a.continent ~= b.continent then return a.continent < b.continent end
+            return a.row < b.row
+        end)
+        travel.candidates, travel.candidateIndex = candidates, 1
+        stage(trip, 'waypoint', 45000)
+        self.status = 'Checking waypoints with the fewest crossings.'
+    end
+
+    local function refreshWaypointCatalog(trip)
+        local travel = trip.travel
+        if not travel.usedWaypointCache then return false end
+        waypointCatalog = nil
+        travel.usedWaypointCache = nil
+        travel.candidates, travel.candidateIndex, travel.catalogRows = nil, nil, nil
+        travel.selectWaitUntil = nil
+        stage(trip, 'waypoint', 35000)
+        self.status = 'Refreshing the Magic Map waypoint cache.'
+        return true
+    end
+
+    local function waypointName(label)
+        return type(label) == 'string' and label:gsub('%s*%[Current Zone%]$', '') or nil
+    end
+
     local function scanTravelWaypoints(trip, wnd, zone)
         local continents, waypoints = wnd.Child('ContinentsList'), wnd.Child('WaypointsList')
         local travel = trip.travel
-        if not travel.candidates then travel.candidates = {}; travel.continentIndex = 1 end
+        if not travel.candidateIndex and not travel.catalogRows then
+            if waypointCatalog then
+                travel.usedWaypointCache = true
+                rankWaypointCatalog(trip, waypointCatalog)
+            else
+                travel.catalogRows, travel.continentIndex = {}, 1
+            end
+        end
         if not travel.candidateIndex then
             local count = tonumber(read(function() return continents.Items() end)) or 0
             if count == 0 then return end
@@ -321,31 +368,31 @@ function Return.new(mq, options)
                     if items == 0 or waypointSig(waypoints) == travel.scanPrevSig then return end
                 end
                 travel.scanWaitUntil, travel.scanPrevSig = nil, nil
-                local current = read(function() return mq.TLO.Zone.ShortName() end)
+                local continentLabel = rowText(continents, ci)
                 for wi = 1, tonumber(read(function() return waypoints.Items() end)) or 0 do
-                    local label = rowText(waypoints, wi)
-                    local short, hops = travel.rank(label)
-                    if hops and short ~= current and not waypointLocked(mq, wi) then
-                        travel.candidates[#travel.candidates + 1] = {continent = ci, row = wi, label = label, hops = hops}
+                    local label = waypointName(rowText(waypoints, wi))
+                    if label and label ~= '' and label ~= 'NULL' then
+                        travel.catalogRows[#travel.catalogRows + 1] = {
+                            continent = ci, continentLabel = continentLabel, row = wi, label = label,
+                        }
                     end
                 end
                 travel.continentIndex = ci + 1
                 return
             end
-            table.sort(travel.candidates, function(a, b)
-                if a.hops ~= b.hops then return a.hops < b.hops end
-                if a.continent ~= b.continent then return a.continent < b.continent end
-                return a.row < b.row
-            end)
-            travel.candidateIndex = 1
-            stage(trip, 'waypoint', 45000)
-            self.status = 'Checking waypoints with the fewest crossings.'
+            if #travel.catalogRows > 0 then waypointCatalog = travel.catalogRows end
+            rankWaypointCatalog(trip, travel.catalogRows)
             return
         end
 
         local candidate = travel.candidates[travel.candidateIndex]
         if not candidate then
+            if refreshWaypointCatalog(trip) then return end
             self:cancel('No unlocked Magic Map waypoint has a mapped route to the destination.')
+            return
+        end
+        if candidate.continentLabel and rowText(continents, candidate.continent) ~= candidate.continentLabel then
+            if not refreshWaypointCatalog(trip) then travel.candidateIndex = travel.candidateIndex + 1 end
             return
         end
         if tonumber(read(function() return continents.SelectedIndex() end)) ~= candidate.continent then
@@ -353,12 +400,12 @@ function Return.new(mq, options)
             notify('WaypointsWnd', 'ContinentsList', 'listselect ' .. candidate.continent)
             return
         end
-        if rowText(waypoints, candidate.row) ~= candidate.label then
+        if waypointName(rowText(waypoints, candidate.row)) ~= candidate.label then
+            if mq.gettime() < (travel.selectWaitUntil or 0) then return end
+            if refreshWaypointCatalog(trip) then return end
             local found = exactRow(waypoints, candidate.label)
             if found then
                 candidate.row = found
-            elseif mq.gettime() < (travel.selectWaitUntil or 0) then
-                return
             else
                 travel.selectWaitUntil = nil
                 travel.candidateIndex = travel.candidateIndex + 1
@@ -717,7 +764,7 @@ function Return.new(mq, options)
         elseif trip.phase == 'arrive' and trip.travel and trip.travel.rank and not trip.sawZoning
             and zone == trip.departureZone and now >= trip.departureCheck then
             trip.travel.candidateIndex = trip.travel.candidateIndex + 1
-            if not trip.travel.candidates[trip.travel.candidateIndex] then
+            if not trip.travel.candidates[trip.travel.candidateIndex] and not trip.travel.usedWaypointCache then
                 self:cancel('No unlocked Magic Map waypoint has a known walking route to the destination.')
                 return false
             elseif open(wnd) then

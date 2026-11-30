@@ -1120,25 +1120,14 @@ local function drawSavedRow(prefix, short, current)
 end
 
 local function drawSavedPlaces(current)
-    if type(selected) == 'string' then
-        local saved = indexOf(favorites, selected)
-        if ImGui.Button((saved and 'Remove favorite: ' or 'Add favorite: ') .. name(selected) .. '###gpsFavorite') then
-            toggleFavorite(selected)
-        end
-    end
     if #favorites > 0 and ImGui.CollapsingHeader('Favorites') then
         for _, short in ipairs(favorites) do drawSavedRow('##favorite_', short, current) end
-    end
-    if #recents > 0 and ImGui.CollapsingHeader('Recent destinations') then
-        for _, short in ipairs(recents) do drawSavedRow('##recent_', short, current) end
     end
 end
 
 local function drawLocalTargets(current)
     local hasLocalNpcs = #localNpcs > 0 and localNpcZone == localZoneKey(current)
     local waypoint = localWaypoint and localWaypoint.zone == localZoneKey(current) and localWaypoint
-    if current ~= 'bazaar' and not hasLocalNpcs and not waypoint then return end
-    ImGui.TextDisabled('Local destinations')
     if current == 'bazaar' then
         local door = mq.TLO.DoorTarget
         local distance
@@ -1172,7 +1161,6 @@ local function drawLocalTargets(current)
             if pressed then selected = target end
         end
     end
-    ImGui.Spacing()
 end
 
 local function drawConnections(current)
@@ -1182,22 +1170,27 @@ local function drawConnections(current)
         return
     end
     local x, y, z = playerPosition()
-    local display = read(function() return ImGui.GetIO().DisplaySize.y end) or 900
-    local maxListHeight = math.max(88, display - ImGui.GetCursorPosY() - 110)
-    local rowSpacing = ImGui.GetTextLineHeightWithSpacing() - ImGui.GetTextLineHeight()
-    if ImGui.BeginChild('##connections', 0, math.min(maxListHeight, #connections * (destinationRowHeight + rowSpacing) + 6), false) then
-        for index, edge in ipairs(connections) do
-            local enabled = zoneEnabled(edge[2])
-            local active = (trip and trip.directExit == edge) or selected == edge[2]
-            local distance = x and y and z and math.sqrt((edge[3] - x)^2 + (edge[4] - y)^2 + (edge[5] - z)^2)
-            local clicked = drawDestinationRow('##exit_' .. edge[2] .. '_' .. index,
-                name(edge[2]) .. (edge.door and ' (door)' or edge.extra and ' (backup)' or '')
-                    .. (enabled and '' or ' (disabled)'), distance, active, enabled)
-            if clicked and enabled and not (trip and trip.directExit == edge) then
-                selected = edge[2]
-                request = edge
-            end
+    for index, edge in ipairs(connections) do
+        local enabled = zoneEnabled(edge[2])
+        local active = (trip and trip.directExit == edge) or selected == edge[2]
+        local distance = x and y and z and math.sqrt((edge[3] - x)^2 + (edge[4] - y)^2 + (edge[5] - z)^2)
+        local clicked = drawDestinationRow('##exit_' .. edge[2] .. '_' .. index,
+            name(edge[2]) .. (edge.door and ' (door)' or edge.extra and ' (backup)' or '')
+                .. (enabled and '' or ' (disabled)'), distance, active, enabled)
+        if clicked and enabled and not (trip and trip.directExit == edge) then
+            selected = edge[2]
+            request = edge
         end
+    end
+end
+
+local function drawLocalDestinations(current)
+    ImGui.TextDisabled('Local destinations')
+    local _, availableHeight = ImGui.GetContentRegionAvail()
+    local minHeight = 3 * (destinationRowHeight + ImGui.GetTextLineHeightWithSpacing() - ImGui.GetTextLineHeight())
+    if ImGui.BeginChild('##localDestinations', 0, math.max(minHeight, math.floor(availableHeight)), true) then
+        drawLocalTargets(current)
+        drawConnections(current)
     end
     ImGui.EndChild()
 end
@@ -1212,7 +1205,7 @@ local function drawFooter(current)
 end
 
 local function draw()
-    ImGui.SetNextWindowSize(320, 450, ImGuiCond.Appearing)
+    ImGui.SetNextWindowSize(320, 450, ImGuiCond.FirstUseEver)
     ImGui.PushStyleVar(ImGuiStyleVar.WindowRounding, 9)
     ImGui.PushStyleVar(ImGuiStyleVar.ChildRounding, 7)
     ImGui.PushStyleVar(ImGuiStyleVar.FrameRounding, 5)
@@ -1238,7 +1231,15 @@ local function draw()
     running, visible = ImGui.Begin('RatQuest GPS###RatQuestGPSDashboard', running)
     if visible then
         local current = zone()
-        if ImGui.BeginChild('##gpsBody', 0, -ImGui.GetTextLineHeightWithSpacing() - 10, false) then
+        local statusText = status ~= 'Choose a destination.' and status or nil
+        local footerHeight = ImGui.GetTextLineHeightWithSpacing() + 10
+        if statusText then
+            local width = ImGui.GetContentRegionAvail()
+            local _, height = ImGui.CalcTextSize(statusText, false, math.max(1, width))
+            footerHeight = footerHeight + height + ImGui.GetTextLineHeightWithSpacing() - ImGui.GetTextLineHeight()
+        end
+        -- Keep the body width stable. The destination list owns its own scrollbar.
+        if ImGui.BeginChild('##gpsBody', 0, -math.ceil(footerHeight), false, ImGuiWindowFlags.NoScrollbar) then
             drawOverview(current)
             ImGui.Spacing()
             drawControls()
@@ -1246,13 +1247,11 @@ local function draw()
             drawSearch()
             drawSavedPlaces(current)
             ImGui.Spacing()
-            drawLocalTargets(current)
-            drawConnections(current)
-            ImGui.Spacing()
             if trip and not routeWindowOpen and ImGui.Button('Show route') then routeWindowOpen = true end
-            if status ~= 'Choose a destination.' then ImGui.TextWrapped(status) end
+            drawLocalDestinations(current)
         end
         ImGui.EndChild()
+        if statusText then ImGui.TextWrapped(statusText) end
         drawFooter(current)
     end
     ImGui.End()

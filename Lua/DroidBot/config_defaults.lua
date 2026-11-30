@@ -260,6 +260,10 @@ return {
     rgPauseEnabled                 = true,
     rgToggleCmd                    = '/lua pause rgmercs',
     ratQuestCastWhileMoving        = false,
+    autoAASpend                    = false,
+    aaSpendThreshold               = 175,
+    aaSpendOrder                   = {},
+    aaSpendTargets                 = {}, -- title -> highest rank to buy; unset means max
     castTimeoutMs                  = 30000, -- summons can be long
     huntUseServerAutoskill          = false,
     huntUseMQ2Melee                = false, -- let MQ2Melee own in-range hunt combat
