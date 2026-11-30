@@ -14272,18 +14272,25 @@ function findTrainableAA(catalog, banked, rejected, order, allowFallback, target
     targets = targets or {}
     local byTitle = aaRowsByTitle(catalog)
 
+    local function reachedLimit(row)
+        return aaReached(row, targets[row.title])
+    end
+
     local function affordable(row)
-        if not row or rejected[row.title] or not row.cost or row.cost <= 0 or row.cost > banked then return end
-        return not aaReached(row, targets[row.title])
+        return row.cost and row.cost > 0 and row.cost <= banked and not reachedLimit(row) and not rejected[row.title]
     end
 
     local checked = {}
     for _, title in ipairs(order) do
         local row = byTitle[title]
-        if row and rejected[title] ~= 'unavailable' and not aaReached(row, targets[title])
-            and row.cost and row.cost > 0 then
+        if not row then return nil, 'Waiting for ' .. title .. ' to appear in the AA list.' end
+        if not reachedLimit(row) then
             if affordable(row) then return row end
-            return nil, row
+            if rejected[title] then return nil, 'Could not train ' .. title .. '. Retrying it in 60 seconds.' end
+            if row.cost and row.cost > banked then
+                return nil, string.format('Waiting for %d AA to train %s.', row.cost, title)
+            end
+            return nil, 'Waiting for ' .. title .. ' to become trainable.'
         end
         checked[title] = true
     end
@@ -14363,7 +14370,7 @@ function pulseAutoAASpend(now)
     local window = mq.TLO.Window('AAWindow')
     local catalog, foundRows = readAASpendingCatalog(window)
     if foundRows then state.aaCatalog = catalog; prune(catalog) end
-    local candidate, saving = findTrainableAA(catalog, banked, spend.rejected, order, allowFallback,
+    local candidate, queueWait = findTrainableAA(catalog, banked, spend.rejected, order, allowFallback,
         config.aaSpendTargets)
     local windowOpen = safeCall(function() return window.Open() end, false) == true
     if (candidate or not foundRows) and not windowOpen and not spend.openedWindow then
@@ -14374,9 +14381,12 @@ function pulseAutoAASpend(now)
     end
     if not candidate or not windowOpen then
         if spend.openedWindow then mq.cmd('/windowstate AAWindow close'); spend.openedWindow = nil end
-        if foundRows and not candidate and saving and not spend.rejected[saving.title] then
-            spend.status = string.format('Saving for %s (%d of %d AA).', saving.title, banked, saving.cost)
-            spend.rejected = {}
+        if foundRows and queueWait then
+            spend.status = queueWait
+            if next(spend.rejected) then
+                spend.nextCheck = now + 60000
+                spend.rejected = {}
+            end
             return
         end
         if foundRows and not candidate and not allowFallback and next(spend.rejected) == nil then
@@ -14394,12 +14404,16 @@ function pulseAutoAASpend(now)
 
     local tabs = window.Child('Subwindows')
     if tonumber(safeCall(function() return tabs.CurrentTabIndex() end, nil)) ~= candidate.tab then
-        safeCall(function() tabs.SetCurrentTab(tostring(candidate.tab))() end, nil)
-        if tonumber(safeCall(function() return tabs.CurrentTabIndex() end, nil)) ~= candidate.tab then
+        if spend.requestedTab == candidate.tab then
+            spend.requestedTab = nil
             spend.rejected[candidate.title] = true
+        else
+            spend.requestedTab = candidate.tab
+            mq.cmdf('/notify AAWindow Subwindows tabselect %d', candidate.tab)
         end
         return
     end
+    spend.requestedTab = nil
     local list = window.Child('List' .. candidate.tab)
     if tonumber(safeCall(function() return list.SelectedIndex() end, nil)) ~= candidate.row then
         local selection = candidate.tab .. ':' .. candidate.row .. ':' .. candidate.title
@@ -17158,7 +17172,9 @@ function pulseRatQuestMythicRepeat()
     end
     if cycle.phase == 'enter' or cycle.phase == 'echo' then
         local sameZone = zone:match('^%d+:') == cycle.base:match('^%d+:')
-        local entered = sameZone and ((zone ~= cycle.base and zone ~= cycle.origin)
+        -- Expedition membership can update while the client still reports the base zone.
+        local instance = tonumber(zone:match(':(%d+)$')) or 0
+        local entered = sameZone and instance > 0 and (zone ~= cycle.origin
             or inRatQuestCrawlExpedition(cycle.title))
         if entered then
             if now < (cycle.nextTaskRead or 0) then return end
@@ -17519,6 +17535,7 @@ function startMythicHunt(titleFilter, preparedCrawl, allowAggro)
 
     local zoneKey = currentZoneKey()
     if not zoneKey or mq.TLO.Me.Zoning() then return end
+    if state.activeZoneKey and state.activeZoneKey ~= zoneKey then return false end
     stopHealthWatchMode(nil)
     selectHealthWatchMode('Hunt')
     state.mythicHunt = {title = crawl.title, kind = crawl.kind, zoneKey = zoneKey,
