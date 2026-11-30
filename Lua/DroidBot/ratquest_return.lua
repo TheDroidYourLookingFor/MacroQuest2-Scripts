@@ -203,7 +203,7 @@ function Return.new(mq, options)
         end
         local trip = {
             travel = {arrived = destination.arrived, finish = finish, names = destination.names,
-                rank = destination.rank, route = destination.route},
+                rank = destination.rank, route = destination.route, stableWaypoints = destination.stableWaypoints},
             continent = destination.continent, waypoint = destination.names[1], hubCommand = hubCommand, beforeHubTravel = beforeHubRetry,
         }
         self.trip = trip
@@ -308,10 +308,10 @@ function Return.new(mq, options)
         local candidates = {}
         for _, entry in ipairs(catalog) do
             local short, hops = travel.rank(entry.label)
-            if hops and short ~= current then
+            if hops and short ~= current and not (travel.stableWaypoints and entry.locked) then
                 candidates[#candidates + 1] = {
                     continent = entry.continent, continentLabel = entry.continentLabel,
-                    row = entry.row, label = entry.label, hops = hops,
+                    row = entry.row, label = entry.label, hops = hops, entry = entry,
                 }
             end
         end
@@ -327,7 +327,7 @@ function Return.new(mq, options)
 
     local function refreshWaypointCatalog(trip)
         local travel = trip.travel
-        if not travel.usedWaypointCache then return false end
+        if not travel.usedWaypointCache or travel.stableWaypoints then return false end
         waypointCatalog = nil
         travel.usedWaypointCache = nil
         travel.candidates, travel.candidateIndex, travel.catalogRows = nil, nil, nil
@@ -374,6 +374,7 @@ function Return.new(mq, options)
                     if label and label ~= '' and label ~= 'NULL' then
                         travel.catalogRows[#travel.catalogRows + 1] = {
                             continent = ci, continentLabel = continentLabel, row = wi, label = label,
+                            locked = waypointLocked(mq, wi),
                         }
                     end
                 end
@@ -406,6 +407,7 @@ function Return.new(mq, options)
             local found = exactRow(waypoints, candidate.label)
             if found then
                 candidate.row = found
+                candidate.entry.row = found
             else
                 travel.selectWaitUntil = nil
                 travel.candidateIndex = travel.candidateIndex + 1
@@ -413,7 +415,8 @@ function Return.new(mq, options)
             end
         end
         travel.selectWaitUntil = nil
-        if waypointLocked(mq, candidate.row) then
+        candidate.entry.locked = waypointLocked(mq, candidate.row)
+        if candidate.entry.locked then
             travel.candidateIndex = travel.candidateIndex + 1
             return
         end
@@ -764,7 +767,7 @@ function Return.new(mq, options)
         elseif trip.phase == 'arrive' and trip.travel and trip.travel.rank and not trip.sawZoning
             and zone == trip.departureZone and now >= trip.departureCheck then
             trip.travel.candidateIndex = trip.travel.candidateIndex + 1
-            if not trip.travel.candidates[trip.travel.candidateIndex] and not trip.travel.usedWaypointCache then
+            if not trip.travel.candidates[trip.travel.candidateIndex] and (not trip.travel.usedWaypointCache or trip.travel.stableWaypoints) then
                 self:cancel('No unlocked Magic Map waypoint has a known walking route to the destination.')
                 return false
             elseif open(wnd) then
