@@ -59,7 +59,7 @@ function isDroidBotFeigning()
 end
 
 APP_NAME = 'Droid Bot'
-APP_VERSION = '0.6.30'
+APP_VERSION = '0.6.32'
 APP_TITLE = APP_NAME .. ' v' .. APP_VERSION
 APP_ECHO_PREFIX = '[' .. APP_NAME .. ']'
 
@@ -15811,6 +15811,7 @@ function mythicSiegeTravelDestination(profile)
         if zKey ~= '' then directNames[zKey] = true end
     end
     local destination = {
+        stableWaypoints = true,
         continent = goal == 'sebilis' and 'Kunark' or 'Planes of Power',
         startOnFoot = (goal == 'sebilis' and 'trakanon') or (goal == 'necropolis' and 'westwastes') or nil,
         names = profile.mapNames or {profile.name, 'The ' .. profile.name},
@@ -17570,10 +17571,7 @@ function pulseMythicSiegeReturn()
     local trip = state.mythicSiegeReturn
     if not trip then return end
     local now = mq.gettime()
-    if now >= (trip.deadline or 0) then
-        trip.status = 'Return timed out. Leave the expedition or use Bazaar and Back manually.'
-        return
-    end
+
     if mq.TLO.Me.Zoning() or isDroidBotFeigning()
         or safeCall(function() return mq.TLO.Me.Dead() end, false) == true then return end
     if DROID_RATQUEST_RETURN and DROID_RATQUEST_RETURN.trip then
@@ -17615,6 +17613,10 @@ function pulseMythicSiegeReturn()
         return
     end
 
+    if trip.deadline and now >= trip.deadline then
+        trip.deadline = now + 600000
+        echoStatus('warn', 'Mythic return is taking longer than expected. DroidBot will keep checking.')
+    end
     if trip.phase == 'leave' then
         local _, instance = zone:match('^(%d+):(%d+)$')
         if zone == trip.instanceZone and instance and tonumber(instance) > 0 then
@@ -17626,9 +17628,11 @@ function pulseMythicSiegeReturn()
         trip.phase = 'hub'
     elseif trip.phase == 'exit' then
         if zone == trip.instanceZone then
-            trip.status = now - (trip.exitAt or now) > 20000
-                and 'Still in the expedition. Click Leave expedition; I will return you to the Bazaar afterward.'
-                or 'Leaving the completed Siege instance.'
+            if now - (trip.exitAt or now) >= 30000 then
+                trip.exitAt = now
+                trip.status = 'Still in the expedition. Retrying the exit.'
+                mq.cmd('/dzquit')
+            end
             return
         end
         trip.phase = 'hub'
