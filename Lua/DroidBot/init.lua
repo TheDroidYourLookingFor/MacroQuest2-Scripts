@@ -26,7 +26,8 @@ DROIDBOT_MYTHIC_SIEGE_PROFILES = {}
 DROIDBOT_MYTHIC_TRIAL_PROFILES = {}
 DROIDBOT_MYTHIC_CRAWLS = {}
 DROIDBOT_MYTHIC_CRAWLS_BY_TITLE = {}
-if mq.luaDir then
+function loadDroidBotMythicProfiles()
+    if not mq.luaDir then return end
     local crawlChunk = loadfile(mq.luaDir .. '/DroidBot/mythic_crawls.lua')
     if crawlChunk then
         local ok, entries = pcall(crawlChunk)
@@ -58,7 +59,7 @@ function isDroidBotFeigning()
 end
 
 APP_NAME = 'Droid Bot'
-APP_VERSION = '0.6.25'
+APP_VERSION = '0.6.29'
 APP_TITLE = APP_NAME .. ' v' .. APP_VERSION
 APP_ECHO_PREFIX = '[' .. APP_NAME .. ']'
 
@@ -2726,6 +2727,8 @@ function resetHuntUnattendedGuard(now)
     state.huntUnattendedProgressAt = now or mq.gettime()
     state.huntUnattendedFeigns = nil
     state.huntUnattendedHold = nil
+    state.huntNoKillPaused = nil
+    state.huntIdleRecovery = nil
 end
 
 function pauseUnattendedHunt(reason)
@@ -2747,6 +2750,7 @@ function checkHuntUnattendedGuard(now)
     local minutes = tonumber(config.huntUnattendedNoKillMinutes) or 15
     if now - state.huntUnattendedProgressAt >= minutes * 60000 then
         pauseUnattendedHunt(string.format('New pulls paused: no confirmed kills in %d minutes.', minutes))
+        state.huntNoKillPaused = true
     end
 end
 
@@ -10337,7 +10341,7 @@ function startSelectedHealthWatchMode()
         end
         if not config.huntEnabled then
             state.epicFarmActive = nil
-            if not state.mythicHunt and readMythicCrawl and currentZoneKey then
+            if config.ratQuestMythicsEnabled ~= false and not state.mythicHunt and readMythicCrawl and currentZoneKey then
                 local zKey = currentZoneKey()
                 if zKey and not tostring(zKey):match(':0$') then
                     for _, kind in ipairs({'crawl', 'siege', 'trial'}) do
@@ -10429,14 +10433,19 @@ end
 
 function drawHealthWatchModeCombo(width)
     local current = healthWatchModeName()
+    local hidden = config.uiHiddenSidebarTabs or {}
+    if hidden.Hunt and hidden.Assist then
+        ImGui.TextUnformatted(current)
+        return
+    end
     ImGui.SetNextItemWidth(width or 120)
     if ImGui.BeginCombo('##hwmodecombo', current) then
-        if ImGui.Selectable('Manual', current == 'Manual') then selectHealthWatchMode('manual') end
-        if current == 'Manual' then ImGui.SetItemDefaultFocus() end
-        if ImGui.Selectable('Hunt', current == 'Hunt') then selectHealthWatchMode('hunt') end
-        if current == 'Hunt' then ImGui.SetItemDefaultFocus() end
-        if ImGui.Selectable('Assist', current == 'Assist') then selectHealthWatchMode('assist') end
-        if current == 'Assist' then ImGui.SetItemDefaultFocus() end
+        for _, mode in ipairs({'Hunt', 'Assist'}) do
+            if not hidden[mode] then
+                if ImGui.Selectable(mode, current == mode) then selectHealthWatchMode(mode:lower()) end
+                if current == mode then ImGui.SetItemDefaultFocus() end
+            end
+        end
         ImGui.EndCombo()
     end
 end
@@ -12811,15 +12820,17 @@ function drawMetricsTab()
 end
 
 function drawDroidBotRatQuestModules()
-    if DROID_WAYSTONES then
+    if state.ratQuestModules or DROID_WAYSTONES then
         config.ratQuestWaystonesEnabled = track(ImGui.Checkbox('Waystones', config.ratQuestWaystonesEnabled),
             config.ratQuestWaystonesEnabled)
     end
-    if DROID_RATQUEST_RETURN then
+    if state.ratQuestModules or DROID_RATQUEST_RETURN then
+        local mythics = config.ratQuestMythicsEnabled ~= false
+        config.ratQuestMythicsEnabled = track(ImGui.Checkbox('Mythics', mythics), mythics)
         local settings = config.ratQuestReturn
         settings.enabled = track(ImGui.Checkbox('Expedition return after death', settings.enabled == true), settings.enabled == true)
     end
-    if DROID_EPIC_FARM then
+    if state.ratQuestModules or DROID_EPIC_FARM then
         local locked = config.huntEnabled or (DROID_RATQUEST_RETURN and DROID_RATQUEST_RETURN.trip)
         if locked then ImGui.BeginDisabled() end
         local enabled = ImGui.Checkbox('Epic Farm 1.0', config.ratQuestEpicEnabled)
@@ -14013,6 +14024,43 @@ function drawDroidBotEpicClass(class)
     if locked then ImGui.EndDisabled() end
 end
 
+local EPIC_CLASS_SHORT_NAMES = {
+    WAR = 'warrior', CLR = 'cleric', PAL = 'paladin', RNG = 'ranger',
+    SHD = 'shadowknight', DRU = 'druid', MNK = 'monk', BRD = 'bard',
+    ROG = 'rogue', SHM = 'shaman', NEC = 'necromancer', WIZ = 'wizard',
+    MAG = 'magician', ENC = 'enchanter', BST = 'beastlord', BER = 'berserker',
+}
+
+function currentDroidBotEpicClasses()
+    local server = tostring(safeCall(function() return mq.TLO.EverQuest.Server() end, '')):lower()
+    if server ~= 'ratquest' then
+        local class = trim(safeCall(function() return mq.TLO.Me.Class.Name() end, '') or ''):lower():gsub('%s+', '')
+        return class ~= '' and {class} or {}
+    end
+
+    local function parse(label)
+        if type(label) ~= 'string' then return end
+        local classes, seen = {}, {}
+        for token in label:gmatch('[^/]+') do
+            local class = EPIC_CLASS_SHORT_NAMES[trim(token):upper()]
+            if not class or seen[class] then return end
+            classes[#classes + 1] = class
+            seen[class] = true
+        end
+        if #classes > 0 and #classes <= 4 then return classes end
+    end
+
+    -- RatQuest puts its real class list in the client title. The standard class
+    -- field may report a compatibility class such as Bard.
+    local title = safeCall(function() return mq.TLO.EverQuest.WinTitle() end, '')
+    local classes = parse(tostring(title):match('%[([^%[%]]+)%]%s*$'))
+    if classes then return classes end
+    return parse(safeCall(function()
+        local inventory = mq.TLO.Window('InventoryWindow')
+        if inventory.Open() then return inventory.Child('IW_ClassAbbr').Text() end
+    end, nil)) or {}
+end
+
 function drawDroidBotEpicQueue()
     local farm = DROID_EPIC_FARM
     local queue = config.ratQuestEpicQueue
@@ -14024,12 +14072,16 @@ function drawDroidBotEpicQueue()
     ImGui.Spacing()
 
     if locked then ImGui.BeginDisabled() end
-    local currentClass = trim(safeCall(function() return mq.TLO.Me.Class.Name() end, '') or ''):lower():gsub('%s+', '')
-    if currentClass ~= '' and farm.routes[currentClass] then
-        if ImGui.Button('Add Current Class (' .. epicFormatClassLabel(currentClass) .. ')') and not locked then
-            if farm:enqueue(currentClass) then markConfigDirty() end
+    local currentClasses = currentDroidBotEpicClasses()
+    if #currentClasses == 0 then ImGui.TextDisabled('Current classes unavailable.') end
+    for _, class in ipairs(currentClasses) do
+        if farm.routes[class] then
+            local label = 'Add ' .. epicFormatClassLabel(class)
+            if ImGui.Button(label) and not locked then
+                if farm:enqueue(class) then markConfigDirty() end
+            end
+            sameLineIfRoom(130)
         end
-        sameLineIfRoom(130)
     end
     if #queue > 0 and ImGui.Button('Clear Queue') and not locked then
         config.ratQuestEpicQueue = {}
@@ -14449,6 +14501,22 @@ function pulseAutoAASpend(now)
     mq.cmd('/notify AAWindow TrainButton leftmouseup')
 end
 
+function pulseAASpendingSafely(now)
+    if now < (state.aaErrorRetryAt or 0) then return end
+    local ok, err = xpcall(function() pulseAutoAASpend(now) end, debug.traceback)
+    if ok then return end
+
+    local spend, request = state.aaSpending, state.aaCatalogRequest
+    if (spend and spend.openedWindow) or (request and request.opened) then
+        pcall(mq.cmd, '/windowstate AAWindow close')
+    end
+    state.aaCatalogRequest = nil
+    state.aaErrorRetryAt = now + 60000
+    state.aaSpending = {nextCheck = state.aaErrorRetryAt, rejected = {},
+        status = 'AA spending failed. Retrying in 60 seconds.'}
+    echoStatus('warn', 'AA spending failed. Hunt can continue. %s', tostring(err))
+end
+
 function drawAASpendingTable(rows)
     if not rows or #rows == 0 then
         ImGui.TextDisabled('No abilities listed.')
@@ -14596,6 +14664,13 @@ function drawAboutTab()
     ImGui.Spacing()
     ImGui.Separator()
     ImGui.Spacing()
+    if collapsible('Appearance', true) then
+        ImGui.TextDisabled('Theme')
+        config.uiTheme = track(drawDroidBotThemePicker(config.uiTheme), config.uiTheme)
+        ImGui.Spacing()
+        config.uiOpacity = track(settingsSliderInt('Window opacity %', 'hwopacity', config.uiOpacity, 35, 100), config.uiOpacity)
+    end
+
     ImGui.TextUnformatted('Software Updates')
     if state.scriptUpdater then
         wrappedText('Automatic checks notify you when an update is available. Restart DroidBot after installing an update.')
@@ -14667,82 +14742,87 @@ function drawPresetsTab()
     if not canImportChar then ImGui.EndDisabled() end
 end
 
-function drawSettingsTab()
-    if (DROID_RATQUEST_RETURN or DROID_EPIC_FARM or DROID_WAYSTONES) and collapsible('RatQuest Modules') then
-        drawDroidBotRatQuestModules()
-    end
-    if collapsible('Appearance', true) then
-        ImGui.TextDisabled('Theme')
-        config.uiTheme = track(drawDroidBotThemePicker(config.uiTheme), config.uiTheme)
-        ImGui.Spacing()
-        config.uiOpacity = track(settingsSliderInt('Window opacity %', 'hwopacity', config.uiOpacity, 35, 100), config.uiOpacity)
-    end
+function drawSettingsTab(pages)
+    drawDroidBotSection('settings_section', {
+        {label = 'Modules & Sidebar', draw = function()
+            if state.ratQuestModules or DROID_RATQUEST_RETURN or DROID_EPIC_FARM or DROID_WAYSTONES then
+                ImGui.TextDisabled('RatQuest modules')
+                drawDroidBotRatQuestModules()
+                ImGui.Spacing()
+            end
+            ImGui.TextDisabled('Visible tabs')
+            config.uiHiddenSidebarTabs = config.uiHiddenSidebarTabs or {}
+            local hidden = config.uiHiddenSidebarTabs
+            for _, page in ipairs(pages or {}) do
+                local shown = not hidden[page.label]
+                if ImGui.Checkbox(page.label .. '##sidebar_visible_' .. page.label, shown) ~= shown then
+                    hidden[page.label] = shown and true or nil
+                    markConfigDirty()
+                end
+            end
+            wrappedText('Use /droidbot menu reset to show all tabs again.')
+        end},
+        {label = 'Window', draw = function()
+            config.uiLockWindow = track(ImGui.Checkbox('Lock window position and size##hwlock', config.uiLockWindow), config.uiLockWindow)
+            config.uiStartMinimized = track(ImGui.Checkbox('Start in Mini mode##hwstartmini', config.uiStartMinimized), config.uiStartMinimized)
+        end},
+        {label = 'Casting', draw = function()
+            config.ratQuestCastWhileMoving = track(ImGui.Checkbox('Allow casting while moving (RatQuest)', config.ratQuestCastWhileMoving), config.ratQuestCastWhileMoving)
+            config.checkIntervalMs = track(ImGui.SliderInt('Scan rate (ms)', config.checkIntervalMs, 100, 2000), config.checkIntervalMs)
+            config.castTimeoutMs   = track(ImGui.SliderInt('Cast timeout (ms)', config.castTimeoutMs, 5000, 60000), config.castTimeoutMs)
+        end},
+        {label = 'Logs & Alerts', draw = function()
+            config.sessionLogEnabled = track(ImGui.Checkbox('Write session log##sessionlog', config.sessionLogEnabled), config.sessionLogEnabled)
+            config.beepOnUnexpectedStop = track(ImGui.Checkbox('Beep when automation stops unexpectedly##stopbeep', config.beepOnUnexpectedStop), config.beepOnUnexpectedStop)
+            wrappedText(droidBotSessionLogPath())
+        end},
+        {label = 'Movement', draw = function()
+            drawMovementModeCombo('Movement engine##settingsmovementengine')
+            wrappedTextColored(0.65, 0.65, 0.65, 1.0,
+                'Global movement engine for hunting, assist catch-up, vendor travel, and follower relay. Rwarp is disabled.')
 
-    if collapsible('Window behavior') then
-        config.uiLockWindow = track(ImGui.Checkbox('Lock window position and size##hwlock', config.uiLockWindow), config.uiLockWindow)
-        config.uiStartMinimized = track(ImGui.Checkbox('Start in Mini mode##hwstartmini', config.uiStartMinimized), config.uiStartMinimized)
-    end
-
-    if collapsible('Script / Casting') then
-        config.ratQuestCastWhileMoving = track(ImGui.Checkbox('Allow casting while moving (RatQuest)', config.ratQuestCastWhileMoving), config.ratQuestCastWhileMoving)
-        config.checkIntervalMs = track(ImGui.SliderInt('Scan rate (ms)', config.checkIntervalMs, 100, 2000), config.checkIntervalMs)
-        config.castTimeoutMs   = track(ImGui.SliderInt('Cast timeout (ms)', config.castTimeoutMs, 5000, 60000), config.castTimeoutMs)
-    end
-
-    if collapsible('Session Log & Stop Alerts') then
-        config.sessionLogEnabled = track(ImGui.Checkbox('Write session log##sessionlog', config.sessionLogEnabled), config.sessionLogEnabled)
-        config.beepOnUnexpectedStop = track(ImGui.Checkbox('Beep when automation stops unexpectedly##stopbeep', config.beepOnUnexpectedStop), config.beepOnUnexpectedStop)
-        wrappedText(droidBotSessionLogPath())
-    end
-
-    if collapsible('Movement Engine') then
-        drawMovementModeCombo('Movement engine##settingsmovementengine')
-        wrappedTextColored(0.65, 0.65, 0.65, 1.0,
-            'Global movement engine for hunting, assist catch-up, vendor travel, and follower relay. Rwarp is disabled.')
-
-        config.navStopDistance = track(settingsSliderInt('MQ2Nav stop distance', 'settings_navstopdist', config.navStopDistance, 1, 100), config.navStopDistance)
-        config.navTimeoutMs = track(settingsSliderInt('MQ2Nav timeout (ms)', 'settings_navtimeout', config.navTimeoutMs, 1000, 60000), config.navTimeoutMs)
-        config.navStallTimeoutMs = track(settingsSliderInt('MQ2Nav no-movement timeout (0 = off)', 'settings_navstall', config.navStallTimeoutMs, 0, 30000), config.navStallTimeoutMs)
-        if state.pendingNavRoute then
-            local elapsed = (mq.gettime() - state.pendingNavRoute.startedAt) / 1000
-            ImGui.Text(string.format('Navigation active for %.1fs', elapsed))
-        elseif state.lastNavResult then
-            wrappedText(state.lastNavResult)
-        end
-        if state.lastNavCommand then wrappedText(state.lastNavCommand) end
-        config.navTargetCmdTemplate = track(settingsInputText('MQ2Nav target template', 'settings_navtargettemplate', config.navTargetCmdTemplate, 160), config.navTargetCmdTemplate)
-        config.navLocCmdTemplate = track(settingsInputText('MQ2Nav loc template', 'settings_navloctemplate', config.navLocCmdTemplate, 160), config.navLocCmdTemplate)
-        config.navStopCmd = track(settingsInputText('MQ2Nav stop command', 'settings_navstopcmd', config.navStopCmd, 96), config.navStopCmd)
-        wrappedTextColored(0.60, 0.60, 0.60, 1.0,
-            'Placeholders: {id}, {distance}, {x}, {y}, {z}. Commands containing /warp are blocked.')
-    end
-
-    if collapsible('MQ2Melee Compatibility', false) then
-        config.mq2MeleeCompatEnabled = track(ImGui.Checkbox('Enable MQ2Melee compatibility##mq2meleecompat', config.mq2MeleeCompatEnabled), config.mq2MeleeCompatEnabled)
-        config.mq2MeleeSuspendDuringHunt = track(ImGui.Checkbox('Keep MQ2Melee off while hunting##mq2meleehuntsettings', config.mq2MeleeSuspendDuringHunt), config.mq2MeleeSuspendDuringHunt)
-        config.mq2MeleeSuspendDuringCasts = track(ImGui.Checkbox('Suspend MQ2Melee during scripted casts/actions##mq2meleecasts', config.mq2MeleeSuspendDuringCasts), config.mq2MeleeSuspendDuringCasts)
-        config.mq2MeleeOffCmd = track(settingsInputText('MQ2Melee off command', 'mq2melee_off_cmd', config.mq2MeleeOffCmd, 64), config.mq2MeleeOffCmd)
-        config.mq2MeleeOnCmd = track(settingsInputText('MQ2Melee on command', 'mq2melee_on_cmd', config.mq2MeleeOnCmd, 64), config.mq2MeleeOnCmd)
-        config.mq2MeleeStickOffCmd = track(settingsInputText('Stick off command', 'mq2melee_stick_off_cmd', config.mq2MeleeStickOffCmd, 64), config.mq2MeleeStickOffCmd)
-        config.mq2MeleeCommandDelayMs = track(ImGui.SliderInt('MQ2Melee command delay (ms)', config.mq2MeleeCommandDelayMs, 0, 1000), config.mq2MeleeCommandDelayMs)
-        if state.mq2MeleeSuspended then
-            wrappedTextColored(0.85, 0.75, 0.15, 1.0, 'MQ2Melee is currently OFF by this script: ' .. tostring(state.mq2MeleeSuspendReason or ''))
-            local hold = shouldKeepMQ2MeleeOffForHunt()
-            if hold then ImGui.BeginDisabled() end
-            if ImGui.Button('Restore MQ2Melee Now') then queueAction({type = 'mq2meleeresume'}) end
-            if hold then ImGui.EndDisabled() end
-        else
-            wrappedTextColored(0.65, 0.65, 0.65, 1.0, 'MQ2Melee is not suspended by this script.')
-        end
-    end
-
-    if collapsible('RGMercs', false) then
-        config.rgPauseEnabled = track(ImGui.Checkbox('Pause RGMercs during scripted casts/actions##rgenabled', config.rgPauseEnabled), config.rgPauseEnabled)
-        if not config.rgPauseEnabled then ImGui.BeginDisabled() end
-        config.rgToggleCmd = track(settingsInputText('RGMercs toggle cmd', 'rg_toggle_cmd', config.rgToggleCmd, 64), config.rgToggleCmd)
-        if not config.rgPauseEnabled then ImGui.EndDisabled() end
-        wrappedTextColored(0.65, 0.65, 0.65, 1.0, 'Ignored while Hunting is enabled; hunting mode does not pause/resume RGMercs.')
-    end
+            config.navStopDistance = track(settingsSliderInt('MQ2Nav stop distance', 'settings_navstopdist', config.navStopDistance, 1, 100), config.navStopDistance)
+            config.navTimeoutMs = track(settingsSliderInt('MQ2Nav timeout (ms)', 'settings_navtimeout', config.navTimeoutMs, 1000, 60000), config.navTimeoutMs)
+            config.navStallTimeoutMs = track(settingsSliderInt('MQ2Nav no-movement timeout (0 = off)', 'settings_navstall', config.navStallTimeoutMs, 0, 30000), config.navStallTimeoutMs)
+            if state.pendingNavRoute then
+                local elapsed = (mq.gettime() - state.pendingNavRoute.startedAt) / 1000
+                ImGui.Text(string.format('Navigation active for %.1fs', elapsed))
+            elseif state.lastNavResult then
+                wrappedText(state.lastNavResult)
+            end
+            if state.lastNavCommand then wrappedText(state.lastNavCommand) end
+            config.navTargetCmdTemplate = track(settingsInputText('MQ2Nav target template', 'settings_navtargettemplate', config.navTargetCmdTemplate, 160), config.navTargetCmdTemplate)
+            config.navLocCmdTemplate = track(settingsInputText('MQ2Nav loc template', 'settings_navloctemplate', config.navLocCmdTemplate, 160), config.navLocCmdTemplate)
+            config.navStopCmd = track(settingsInputText('MQ2Nav stop command', 'settings_navstopcmd', config.navStopCmd, 96), config.navStopCmd)
+            wrappedTextColored(0.60, 0.60, 0.60, 1.0,
+                'Placeholders: {id}, {distance}, {x}, {y}, {z}. Commands containing /warp are blocked.')
+        end},
+        {label = 'MQ2Melee', draw = function()
+            config.mq2MeleeCompatEnabled = track(ImGui.Checkbox('Enable MQ2Melee compatibility##mq2meleecompat', config.mq2MeleeCompatEnabled), config.mq2MeleeCompatEnabled)
+            config.mq2MeleeSuspendDuringHunt = track(ImGui.Checkbox('Keep MQ2Melee off while hunting##mq2meleehuntsettings', config.mq2MeleeSuspendDuringHunt), config.mq2MeleeSuspendDuringHunt)
+            config.mq2MeleeSuspendDuringCasts = track(ImGui.Checkbox('Suspend MQ2Melee during scripted casts/actions##mq2meleecasts', config.mq2MeleeSuspendDuringCasts), config.mq2MeleeSuspendDuringCasts)
+            config.mq2MeleeOffCmd = track(settingsInputText('MQ2Melee off command', 'mq2melee_off_cmd', config.mq2MeleeOffCmd, 64), config.mq2MeleeOffCmd)
+            config.mq2MeleeOnCmd = track(settingsInputText('MQ2Melee on command', 'mq2melee_on_cmd', config.mq2MeleeOnCmd, 64), config.mq2MeleeOnCmd)
+            config.mq2MeleeStickOffCmd = track(settingsInputText('Stick off command', 'mq2melee_stick_off_cmd', config.mq2MeleeStickOffCmd, 64), config.mq2MeleeStickOffCmd)
+            config.mq2MeleeCommandDelayMs = track(ImGui.SliderInt('MQ2Melee command delay (ms)', config.mq2MeleeCommandDelayMs, 0, 1000), config.mq2MeleeCommandDelayMs)
+            if state.mq2MeleeSuspended then
+                wrappedTextColored(0.85, 0.75, 0.15, 1.0, 'MQ2Melee is currently OFF by this script: ' .. tostring(state.mq2MeleeSuspendReason or ''))
+                local hold = shouldKeepMQ2MeleeOffForHunt()
+                if hold then ImGui.BeginDisabled() end
+                if ImGui.Button('Restore MQ2Melee Now') then queueAction({type = 'mq2meleeresume'}) end
+                if hold then ImGui.EndDisabled() end
+            else
+                wrappedTextColored(0.65, 0.65, 0.65, 1.0, 'MQ2Melee is not suspended by this script.')
+            end
+        end},
+        {label = 'RGMercs', draw = function()
+            config.rgPauseEnabled = track(ImGui.Checkbox('Pause RGMercs during scripted casts/actions##rgenabled', config.rgPauseEnabled), config.rgPauseEnabled)
+            if not config.rgPauseEnabled then ImGui.BeginDisabled() end
+            config.rgToggleCmd = track(settingsInputText('RGMercs toggle cmd', 'rg_toggle_cmd', config.rgToggleCmd, 64), config.rgToggleCmd)
+            if not config.rgPauseEnabled then ImGui.EndDisabled() end
+            wrappedTextColored(0.65, 0.65, 0.65, 1.0, 'Ignored while Hunting is enabled; hunting mode does not pause/resume RGMercs.')
+        end},
+    })
 
     ImGui.Spacing()
     if ImGui.Button('Save now') then
@@ -15183,7 +15263,8 @@ function drawDroidBotWaystones()
 end
 
 function drawHealthWatchTabs(spells, busy)
-    local pages = {
+    local pages
+    pages = {
         {
             label = 'Player',
             draw = function()
@@ -15220,20 +15301,20 @@ function drawHealthWatchTabs(spells, busy)
             end,
         },
         { label = 'Bots', draw = function() drawEmuHelperTab(busy) end },
-        { label = 'Metrics',   draw = drawMetricsTab },
+        { label = 'AA', draw = drawAASpendingTab },
+        { label = 'Metrics', draw = drawMetricsTab },
         { label = 'Console', draw = function()
             drawDroidBotSection('console_section', {
                 {label = 'Events', draw = drawEventLogTab},
                 {label = 'Action queue', draw = drawDroidBotActionQueue},
             })
         end },
-        { label = 'AA', draw = drawAASpendingTab },
         { label = 'Presets', draw = drawPresetsTab },
-        { label = 'Settings',  draw = drawSettingsTab },
+        { label = 'Settings', draw = function() drawSettingsTab(pages) end },
         { label = 'About', draw = drawAboutTab },
     }
-    local firstModule = #pages + 1
-    if DROID_RATQUEST_RETURN or state.mythicHunt then
+    local defaultCount = #pages
+    if config.ratQuestMythicsEnabled ~= false and (DROID_RATQUEST_RETURN or state.mythicHunt) then
         pages[#pages + 1] = { label = 'Mythics', draw = function() drawMythicHuntPanel(busy) end }
     end
     if DROID_EPIC_FARM and config.ratQuestEpicEnabled then
@@ -15242,20 +15323,39 @@ function drawHealthWatchTabs(spells, busy)
     if DROID_WAYSTONES and config.ratQuestWaystonesEnabled then
         pages[#pages + 1] = { label = 'Waystones', draw = drawDroidBotWaystones }
     end
+    local visible = {}
+    local firstModule
+    local hidden = config.uiHiddenSidebarTabs or {}
+    for index, page in ipairs(pages) do
+        if not hidden[page.label] then
+            visible[#visible + 1] = page
+            if index > defaultCount and not firstModule then firstModule = #visible end
+        end
+    end
+    if #visible == 0 then
+        ImGui.TextDisabled('All tabs are hidden.')
+        if ImGui.Button('Show Settings') then
+            hidden.Settings = nil
+            state.uiPages = state.uiPages or {}
+            state.uiPages.workspace = 'Settings'
+            markConfigDirty()
+        end
+        return
+    end
     if state.uiPages and state.uiPages.workspace == 'AA Spending' then state.uiPages.workspace = 'AA' end
     if state.uiPages and state.uiPages.workspace == 'Epic Farm' then state.uiPages.workspace = 'Epics' end
-    local selected = droidBotPageChoice('workspace', pages)
+    local selected = droidBotPageChoice('workspace', visible)
     local width = ImGui.GetContentRegionAvail()
     if width >= 540 then
         local navWidth = math.floor(width * 0.17)
-        for _, page in ipairs(pages) do
+        for _, page in ipairs(visible) do
             navWidth = math.max(navWidth, ImGui.CalcTextSize(page.label) + 32)
         end
         ImGui.PushStyleColor(ImGuiCol.ChildBg, UI.cardBg[1], UI.cardBg[2], UI.cardBg[3], 1)
         if ImGui.BeginChild('##workspace_nav', navWidth, 0, true) then
             ImGui.PushStyleVar(ImGuiStyleVar.ButtonTextAlign, 0.15, 0.5)
             local itemHeight = ImGui.GetFontSize() + 12
-            for index, page in ipairs(pages) do
+            for index, page in ipairs(visible) do
                 if index == firstModule then
                     ImGui.Spacing()
                     ImGui.Separator()
@@ -15273,7 +15373,7 @@ function drawHealthWatchTabs(spells, busy)
         ImGui.SameLine()
     else
         ImGui.SetNextItemWidth(math.min(210, width))
-        selected = droidBotPageCombo('workspace', pages, selected)
+        selected = droidBotPageCombo('workspace', visible, selected)
     end
     ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, 12, 6)
     if ImGui.BeginChild('##workspace_' .. selected.label, 0, 0, false, ImGuiWindowFlags.AlwaysUseWindowPadding) then
@@ -15288,7 +15388,7 @@ function drawHealthWatchTabs(spells, busy)
 end
 
 function drawGui()
-    drawMythicTracker()
+    if state.mythicsRequested then drawMythicTracker() end
     if state.minimized or not state.openGUI then
         drawMiniGui()
         return
@@ -15797,6 +15897,7 @@ function beginMythicSiegeLaunch(profileKey, kind)
             if mq.flushevents then mq.flushevents('DroidMythicSiegeOffer') end
             launch.phase, launch.status = 'echo', 'Travel complete. Finding Echo of the Past.'
         else
+            launch.retryable = true
             launch.phase, launch.status = 'error', message or ('Could not reach ' .. (profile.zoneName or profile.name) .. '.')
         end
     end, command, usesBazaarAA and function()
@@ -15808,6 +15909,7 @@ function beginMythicSiegeLaunch(profileKey, kind)
         state.bagVendorLastAAUse = os.time()
     end or nil)
     if not started then
+        launch.retryable = true
         launch.phase, launch.status = 'error', travelReason or 'Could not begin travel.'
         return false
     end
@@ -15836,11 +15938,12 @@ function pulseMythicSiegeLaunch()
     local launch = state.mythicLaunch
     if not launch then return end
     local label = launch.kind == 'trial' and 'Trial' or 'Siege'
+    if launch.phase == 'error' then return end
     if mq.gettime() >= (launch.deadline or 0) then
+        launch.retryable = true
         launch.phase, launch.status = 'error', ('' .. label .. ' launch timed out. You can cancel and try again.')
         return
     end
-    if launch.phase == 'error' then return end
     if launch.phase == 'travel' then
         if DROID_RATQUEST_RETURN and DROID_RATQUEST_RETURN.trip then
             launch.status = DROID_RATQUEST_RETURN.status or launch.status
@@ -15848,6 +15951,7 @@ function pulseMythicSiegeLaunch()
             if mq.flushevents then mq.flushevents('DroidMythicSiegeOffer') end
             launch.phase, launch.status = 'echo', 'Travel complete. Finding Echo of the Past.'
         else
+            launch.retryable = true
             launch.phase, launch.status = 'error', 'Travel ended before reaching ' .. launch.profile.name .. '.'
         end
         return
@@ -16847,9 +16951,18 @@ function mythicPullHoldReason()
     return hunt and hunt.pullHoldReason or nil
 end
 
+function deferMythicCrawl(queue, title, reason)
+    queue.retryAfter = queue.retryAfter or {}
+    queue.retryAfter[title] = mq.gettime() + 60000
+    queue.current = nil
+    queue.status = 'Deferred ' .. title .. ' for 60 seconds. ' .. tostring(reason)
+    echoStatus('warn', '%s', queue.status)
+end
+
 function findNextMythicCrawl(queue, excludeTitle)
     local soonest, soonestSeconds
     local count = #DROIDBOT_MYTHIC_CRAWLS
+    local now = queue.retryAfter and mq.gettime() or 0
     for offset = 1, count do
         local index = ((queue.lastIndex or 0) + offset - 1) % count + 1
         local entry = DROIDBOT_MYTHIC_CRAWLS[index]
@@ -16857,6 +16970,10 @@ function findNextMythicCrawl(queue, excludeTitle)
             or (not queue.singleTitle and config.ratQuestCrawlSelected[entry.title])
         if selected and entry.title ~= excludeTitle then
             local remaining = mythicCrawlReplaySeconds(entry.title, true)
+            local retryAt = queue.retryAfter and queue.retryAfter[entry.title]
+            if retryAt and retryAt > now then
+                remaining = math.max(remaining or 0, math.ceil((retryAt - now) / 1000))
+            end
             if remaining == 0 then return entry, index end
             if remaining and remaining > 0 and (not soonestSeconds or remaining < soonestSeconds) then
                 soonest, soonestSeconds = entry, remaining
@@ -16906,7 +17023,7 @@ function pulseMythicCrawlQueue()
                 for idx, cand in ipairs(DROIDBOT_MYTHIC_CRAWLS or {}) do
                     if cand.title == crawlEntry.title then queue.lastIndex = idx; break end
                 end
-                queue.current = crawlEntry.title
+                if state.activeZoneKey and state.activeZoneKey ~= zone then return end
                 if activeCrawl.complete then
                     state.mythicHunt = {
                         title = crawlEntry.title, kind = 'crawl', zoneKey = zone,
@@ -16917,16 +17034,26 @@ function pulseMythicCrawlQueue()
                         selectHealthWatchMode('Hunt')
                         startSelectedHealthWatchMode()
                     end
-                    queue.status = 'Crawl cleared. Checking replay timer.'
+                    if config.huntEnabled then
+                        queue.current = crawlEntry.title
+                        queue.status = 'Crawl cleared. Checking replay timer.'
+                    else
+                        state.mythicHunt = nil
+                        queue.status = 'Crawl cleared. Waiting to resume Hunt.'
+                    end
                 elseif config.huntEnabled then
                     state.mythicHunt = {
                         title = crawlEntry.title, kind = 'crawl', zoneKey = zone,
                         nextRead = now, progress = activeCrawl,
                     }
+                    queue.current = crawlEntry.title
                     queue.status = 'In progress: ' .. crawlEntry.title
                     echoStatus('info', 'Adopted active Mythic Crawl: %s', crawlEntry.title)
                 elseif startMythicHunt(crawlEntry.title, activeCrawl, true) then
+                    queue.current = crawlEntry.title
                     queue.status = 'In progress: ' .. crawlEntry.title
+                else
+                    queue.status = 'Crawl active. Waiting to start Hunt.'
                 end
                 return
             end
@@ -16962,8 +17089,8 @@ function pulseMythicCrawlQueue()
 
     local function failed(reason)
         if state.mythicCrawlQueue ~= queue then return end
-        state.mythicRepeat, queue.current, queue.paused = nil, nil, true
-        queue.status = reason or 'Could not reach the Crawl zone.'
+        state.mythicRepeat = nil
+        deferMythicCrawl(queue, entry.title, reason or 'Could not reach the Crawl zone.')
     end
     local cycle = {title = entry.title, rotation = true, phase = 'travel', deadline = now + 1800000,
         status = 'Traveling to ' .. entry.title}
@@ -17141,8 +17268,7 @@ function pulseRatQuestMythicRepeat()
     if now >= cycle.deadline then
         state.mythicRepeat = nil
         if cycle.rotation and state.mythicCrawlQueue then
-            state.mythicCrawlQueue.paused, state.mythicCrawlQueue.current = true, nil
-            state.mythicCrawlQueue.status = 'Crawl rotation paused: ' .. cycle.status
+            deferMythicCrawl(state.mythicCrawlQueue, cycle.title, 'Instance entry timed out. ' .. cycle.status)
         end
         echoStatus('warn', 'Mythic repeat timed out: %s', cycle.status)
         return
@@ -17576,6 +17702,13 @@ function healthwatchCommand(...)
         minimizeGui()
     elseif cmd == 'full' then
         restoreFullGui()
+    elseif cmd == 'menu' and trim(args[2] or ''):lower() == 'reset' then
+        config.uiHiddenSidebarTabs = {}
+        state.uiPages = state.uiPages or {}
+        state.uiPages.workspace = 'Settings'
+        markConfigDirty()
+        restoreFullGui()
+        echoStatus('success', 'Sidebar reset.')
     elseif cmd == 'mode' then
         local modeName = trim(args[2] or '')
         if modeName == '' then
@@ -17595,6 +17728,10 @@ function healthwatchCommand(...)
             echoStatus('info', 'Rwarp is disabled. Movement is fixed to %s.', movementModeLabel(config.movementMode))
         end
     elseif cmd == 'mythic' then
+        if config.ratQuestMythicsEnabled == false then
+            echoStatus('info', 'Mythics is disabled in Settings.')
+            return
+        end
         local sub = trim(args[2] or ''):lower()
         if sub == 'tracker' then
             setMythicTrackerOpen(not config.mythicTrackerOpen)
@@ -17617,6 +17754,7 @@ function healthwatchCommand(...)
         local sub = trim(args[2] or ''):lower()
         if sub == 'pause' or sub == 'resume' then
             state.huntPullsPaused = sub == 'pause'
+            state.huntNoKillPaused = nil
             if sub == 'resume' then resetHuntUnattendedGuard() end
             echoStatus('info', state.huntPullsPaused and 'New pulls paused.' or 'New pulls resumed.')
         else
@@ -17687,7 +17825,7 @@ function healthwatchCommand(...)
         state.eventLogLastDrawEntry = nil
         echoStatus('success', 'Console cleared.')
     elseif cmd == 'help' then
-        echoStatus('info', 'Commands: /droidbot [gui|mini|full|mode|movement|hunt|mythic|bags|assist|bots|form|camp|clearcamp|combat|preset|status|update|consoleclear] (/healthwatch also works).')
+        echoStatus('info', 'Commands: /droidbot [gui|mini|full|mode|movement|hunt|mythic|bags|assist|bots|form|camp|clearcamp|combat|preset|status|update|consoleclear|menu reset] (/healthwatch also works).')
     else
         echoStatus('warn', 'Unknown /droidbot option: %s. Use /droidbot help.', cmd)
     end
@@ -17854,6 +17992,62 @@ function resetZoneLocalState(zoneKey, reloaded)
     return true
 end
 
+function pulseDroidBotIdleRecovery(now)
+    local hunt, launch = state.mythicHunt, state.mythicLaunch
+    local queue = state.mythicSiegeQueue
+    local pipe = state.mythicOvernight
+    local retryLaunch = not config.huntEnabled and launch and launch.phase == 'error'
+        and launch.retryable and queue and not queue.paused and queue.kind == launch.kind
+        and queue.currentKey == launch.profileKey
+    local recoveringHunt = config.huntEnabled and not launch and not state.epicFarmActive
+        and (not state.huntPullsPaused or state.huntNoKillPaused)
+        and not (hunt and (hunt.confirmedComplete or hunt.serverCleared or hunt.finishReason or hunt.pullHoldReason))
+    local owner = retryLaunch and launch or recoveringHunt and (hunt or 'hunt')
+    if not owner or (pipe and pipe.paused) or state.deathHold
+        or (state.mythicCrawlQueue and state.mythicCrawlQueue.paused)
+        or state.mythicRepeat or state.mythicSiegeReturn or state.bagVendorBusy
+        or (DROID_RATQUEST_RETURN and DROID_RATQUEST_RETURN.trip)
+        or state.pendingNavRoute or navigationActive() or navigationPaused()
+        or mq.TLO.Me.Zoning() or mq.TLO.Me.Moving() or mq.TLO.Me.Combat()
+        or isDroidBotFeigning() or isCasting() or healIsPending() then
+        state.huntIdleRecovery = nil
+        return
+    end
+
+    local zone = currentZoneKey()
+    if not zone or state.activeZoneKey ~= zone or (hunt and hunt.zoneKey ~= zone) then
+        state.huntIdleRecovery = nil
+        return
+    end
+    local idle = state.huntIdleRecovery
+    local progress = state.huntLastKillTime or 0
+    if not idle or idle.owner ~= owner or idle.zone ~= zone or idle.progress ~= progress then
+        state.huntIdleRecovery = {owner = owner, zone = zone, progress = progress, since = now}
+        return
+    end
+    if now - idle.since < 15 * 60000 then return end
+    idle.since = now
+    if next(huntAggroIds()) or actionQueueCount() > 0 then return end
+
+    if retryLaunch then
+        if mythicSiegeLockoutSeconds(launch.profile) ~= 0 then return end
+        state.mythicLaunch = nil
+        queue.currentKey, queue.nextCheck = nil, 0
+        queue.status = 'Retrying launch after 15 minutes idle.'
+        echoStatus('warn', '%s', queue.status)
+        return
+    end
+
+    if huntRecoveryHoldsPull() then return end
+    if state.huntNoKillPaused then
+        state.huntPullsPaused = false
+        resetHuntUnattendedGuard(now)
+    end
+    resetZoneLocalState(zone, true)
+    state.huntStatus = 'Reacquiring targets after 15 minutes idle.'
+    echoStatus('warn', '%s', state.huntStatus)
+end
+
 function loadDroidBotModule(name)
     local ok, module = pcall(require, 'DroidBot.' .. name)
     if not ok and mq.luaDir then
@@ -17974,9 +18168,7 @@ DROID_EPIC_CLASSES = {
     'rogue', 'shadowknight', 'shaman', 'warrior', 'wizard',
 }
 
-function loadRatQuestReturn()
-    local server = safeCall(function() return mq.TLO.EverQuest.Server() end, '')
-    if trim(tostring(server)):lower() ~= 'ratquest' then return end
+function loadDroidBotWaystones()
     local ringsOK, rings = loadDroidBotModule('ratquest_waystones')
     if ringsOK and type(rings) == 'table' and type(rings.new) == 'function' then
         DROID_WAYSTONES = rings.new(mq, {
@@ -18008,6 +18200,9 @@ function loadRatQuestReturn()
             DROID_WAYSTONES:hint(line)
         end, {keepLinks = true})
     end
+end
+
+function loadDroidBotEpics()
     local epicOK, epic = loadDroidBotModule('epic_farm')
     if epicOK and type(epic) == 'table' and type(epic.new) == 'function' then
         local routes = {}
@@ -18030,6 +18225,74 @@ function loadRatQuestReturn()
     else
         echoStatus('warn', 'Epic Farm could not load: %s', tostring(epic))
     end
+end
+
+function syncDroidBotRatQuestModules()
+    if not state.ratQuestModules then return end
+    local needsTravel = config.ratQuestMythicsEnabled ~= false or config.ratQuestEpicEnabled == true
+        or (config.ratQuestReturn and config.ratQuestReturn.enabled == true)
+    if state.ratQuestTravelRequested ~= needsTravel then
+        state.ratQuestTravelRequested = needsTravel
+        if needsTravel and not DROID_RATQUEST_RETURN then loadRatQuestReturn() end
+    end
+    local mythics = config.ratQuestMythicsEnabled ~= false and DROID_RATQUEST_RETURN ~= nil
+    if state.mythicsRequested ~= mythics then
+        local wasEnabled = state.mythicsRequested
+        state.mythicsRequested = mythics
+        if mythics then
+            loadDroidBotMythicProfiles()
+            registerDroidBotMythicEvents()
+        elseif wasEnabled then
+            for _, event in ipairs({'DroidCrawlStatus', 'DroidCrawlTaskUpdated', 'DroidMythicCleared',
+                'DroidMythicTrialCleared', 'DroidMythicSiegeCleared', 'DroidMythicSiegeOffer', 'DroidMythicOffer'}) do
+                mq.unevent(event)
+            end
+            local traveling = state.mythicLaunch or state.mythicRepeat or state.mythicSiegeReturn
+            state.mythicCrawlQueue, state.mythicSiegeQueue, state.mythicOvernight = nil, nil, nil
+            state.mythicLaunch, state.mythicRepeat, state.mythicSiegeReturn = nil, nil, nil
+            if traveling and not state.epicFarmActive and DROID_RATQUEST_RETURN and DROID_RATQUEST_RETURN.trip then
+                DROID_RATQUEST_RETURN:cancel('Mythics disabled.')
+            end
+            if state.mythicHunt then stopHealthWatchMode('Mythics disabled.') end
+            DROIDBOT_MYTHIC_CRAWLS, DROIDBOT_MYTHIC_CRAWLS_BY_TITLE = {}, {}
+            DROIDBOT_MYTHIC_SIEGE_PROFILES, DROIDBOT_MYTHIC_TRIAL_PROFILES = {}, {}
+        end
+    end
+    local waystones = config.ratQuestWaystonesEnabled == true
+    if state.waystonesRequested ~= waystones then
+        state.waystonesRequested = waystones
+        if waystones then
+            loadDroidBotWaystones()
+        elseif DROID_WAYSTONES then
+            local ownsRoute = DROID_WAYSTONES.ringRoute
+            DROID_WAYSTONES:stopTour('Waystones disabled.')
+            if ownsRoute and state.pendingNavRoute then state.pendingNavRoute.cancelRequested = true end
+            mq.unevent('DroidWaystoneHint')
+            DROID_WAYSTONES = nil
+            state.stopWaystoneTour = nil
+        end
+    end
+    local epics = config.ratQuestEpicEnabled == true
+    if state.epicsRequested ~= epics then
+        state.epicsRequested = epics
+        if epics then
+            loadDroidBotEpics()
+        elseif DROID_EPIC_FARM then
+            if state.epicFarmActive then
+                if DROID_RATQUEST_RETURN and DROID_RATQUEST_RETURN.trip then
+                    DROID_RATQUEST_RETURN:cancel('Epics disabled.')
+                end
+                stopHealthWatchMode('Epics disabled.')
+            end
+            DROID_EPIC_FARM = nil
+        end
+    end
+    if not needsTravel and DROID_RATQUEST_RETURN and not DROID_RATQUEST_RETURN.trip then
+        DROID_RATQUEST_RETURN = nil
+    end
+end
+
+function loadRatQuestReturn()
     local expeditionOK, expedition = loadDroidBotModule('ratquest_expedition')
     if not expeditionOK then echoStatus('warn', 'Expedition travel could not load: %s', tostring(expedition)) end
     local ok, module = loadDroidBotModule('ratquest_return')
@@ -18123,55 +18386,57 @@ function markDroidMythicCleared(_, zone, kind)
         end
     end
 end
-mq.event('DroidCrawlStatus', '[mythic] Mythic Crawl: #*#', captureRatQuestCrawlStatus)
-mq.event('DroidCrawlTaskUpdated', "Your task 'Mythic Crawl: #*#' has been updated.", function()
-    if state.mythicHunt and state.mythicHunt.kind == 'crawl' then state.mythicHunt.nextRead = 0 end
-end)
-mq.event('DroidMythicCleared', 'Mythic Crawl: #1# is cleared!', function(line, zone)
-    markDroidMythicCleared(line, zone, 'crawl')
-end)
-mq.event('DroidMythicTrialCleared', 'Mythic Trial: #1# is cleared!', function(line, boss)
-    markDroidMythicCleared(line, boss, 'trial')
-end)
-mq.event('DroidMythicSiegeCleared', 'Mythic Siege: #1# is cleared!', function(line, zone)
-    markDroidMythicCleared(line, zone, 'siege')
-end)
-mq.event('DroidMythicSiegeOffer', '#*#', captureDroidMythicSiegeLinks, {keepLinks = true})
-mq.event('DroidMythicOffer', '#*#', function(line)
-    local cycle = state.mythicRepeat
-    if not cycle or not cycle.echoId or tonumber(mq.TLO.Target.ID()) ~= cycle.echoId
-        or currentZoneKey() ~= cycle.base then return end
-    local lower = tostring(line or ''):lower()
-    if isDroidMythicChatSpoof(lower) then return end
-    if cycle.phase == 'enter' then
-        local title = cycle.title:sub(#'Mythic Crawl: ' + 1):lower()
-        local echoPrompt = lower:find('echo of the past tells you', 1, true)
-            and lower:find('when you are', 1, true) and lower:find('ready', 1, true)
-            and lower:find('proceed into the portal', 1, true)
-        if not cycle.readySent and (echoPrompt or (lower:find(title, 1, true) and lower:find('is ready', 1, true))) then
-            cycle.ready = true
+function registerDroidBotMythicEvents()
+    mq.event('DroidCrawlStatus', '[mythic] Mythic Crawl: #*#', captureRatQuestCrawlStatus)
+    mq.event('DroidCrawlTaskUpdated', "Your task 'Mythic Crawl: #*#' has been updated.", function()
+        if state.mythicHunt and state.mythicHunt.kind == 'crawl' then state.mythicHunt.nextRead = 0 end
+    end)
+    mq.event('DroidMythicCleared', 'Mythic Crawl: #1# is cleared!', function(line, zone)
+        markDroidMythicCleared(line, zone, 'crawl')
+    end)
+    mq.event('DroidMythicTrialCleared', 'Mythic Trial: #1# is cleared!', function(line, boss)
+        markDroidMythicCleared(line, boss, 'trial')
+    end)
+    mq.event('DroidMythicSiegeCleared', 'Mythic Siege: #1# is cleared!', function(line, zone)
+        markDroidMythicCleared(line, zone, 'siege')
+    end)
+    mq.event('DroidMythicSiegeOffer', '#*#', captureDroidMythicSiegeLinks, {keepLinks = true})
+    mq.event('DroidMythicOffer', '#*#', function(line)
+        local cycle = state.mythicRepeat
+        if not cycle or not cycle.echoId or tonumber(mq.TLO.Target.ID()) ~= cycle.echoId
+            or currentZoneKey() ~= cycle.base then return end
+        local lower = tostring(line or ''):lower()
+        if isDroidMythicChatSpoof(lower) then return end
+        if cycle.phase == 'enter' then
+            local title = cycle.title:sub(#'Mythic Crawl: ' + 1):lower()
+            local echoPrompt = lower:find('echo of the past tells you', 1, true)
+                and lower:find('when you are', 1, true) and lower:find('ready', 1, true)
+                and lower:find('proceed into the portal', 1, true)
+            if not cycle.readySent and (echoPrompt or (lower:find(title, 1, true) and lower:find('is ready', 1, true))) then
+                cycle.ready = true
+            end
+            return
         end
-        return
-    end
-    if cycle.phase ~= 'echo' then return end
-    if cycle.menuRequested == nil and lower:find('choose in the window', 1, true) and lower:find('menu', 1, true) then
-        cycle.menuRequested, cycle.nextHail = false, 0
-    end
-    if not lower:find(cycle.title:lower(), 1, true) then return end
-    if lower:find('[' .. cycle.title:lower() .. ']', 1, true)
-        or lower:find('is ready', 1, true) then
-        cycle.offerReady, cycle.nextHail = true, 0
-        return
-    end
-    local separator = string.char(18)
-    for payload in tostring(line):gmatch(separator .. '(.-)' .. separator) do
-        if #payload > 77 and tonumber(payload:sub(2, 9), 16) == 999999
-            and trim(payload:sub(78):gsub('[%c\127]', '')):lower() == cycle.title:lower() then
+        if cycle.phase ~= 'echo' then return end
+        if cycle.menuRequested == nil and lower:find('choose in the window', 1, true) and lower:find('menu', 1, true) then
+            cycle.menuRequested, cycle.nextHail = false, 0
+        end
+        if not lower:find(cycle.title:lower(), 1, true) then return end
+        if lower:find('[' .. cycle.title:lower() .. ']', 1, true)
+            or lower:find('is ready', 1, true) then
             cycle.offerReady, cycle.nextHail = true, 0
             return
         end
-    end
-end, {keepLinks = true})
+        local separator = string.char(18)
+        for payload in tostring(line):gmatch(separator .. '(.-)' .. separator) do
+            if #payload > 77 and tonumber(payload:sub(2, 9), 16) == 999999
+                and trim(payload:sub(78):gsub('[%c\127]', '')):lower() == cycle.title:lower() then
+                cycle.offerReady, cycle.nextHail = true, 0
+                return
+            end
+        end
+    end, {keepLinks = true})
+end
 mq.event('DroidDeathNoticeShort', 'You died.', markDroidBotDeathNotice)
 mq.event('DroidHealCannotAffectNpc', 'That spell can not affect this target NPC.#*#', function()
     if state.selfHealThroughActive then state.selfHealThroughRejected = true end
@@ -18193,7 +18458,8 @@ function checkDroidBotDeathHold()
             returning:cancel('RatQuest return stopped after another death.')
             returning = nil
         end
-        if returning and (not config.huntEnabled or state.huntPullsPaused) then returning = nil end
+        if returning and (not config.huntEnabled or state.huntPullsPaused
+            or (config.ratQuestReturn and config.ratQuestReturn.enabled ~= true)) then returning = nil end
         local mythicTitle = state.mythicHunt and state.mythicHunt.title
         local checkpoint = state.huntLastKillPosition
         local epicFarm = state.epicFarmActive
@@ -18241,31 +18507,35 @@ local loopOk, loopError = xpcall(function()
         if profilePath and not state.configLoaded and not mq.TLO.Me.Zoning() then
             state.configProfilePath = profilePath
             loadConfig()
-            loadRatQuestReturn()
+            local server = safeCall(function() return mq.TLO.EverQuest.Server() end, '')
+            state.ratQuestModules = trim(tostring(server)):lower() == 'ratquest'
             state.configLoaded = true
             state.dirty = false
         end
+        if state.ratQuestModules and profilePath == state.configProfilePath then syncDroidBotRatQuestModules() end
         -- Cast messages are otherwise read only during attack casts and would queue up.
         pumpHuntCastEvents()
         openStuckGrate()
         mq.doevents('DroidDeathNotice')
         mq.doevents('DroidDeathNoticeShort')
-        mq.doevents('DroidCrawlStatus')
-        mq.doevents('DroidCrawlTaskUpdated')
-        mq.doevents('DroidMythicCleared')
-        mq.doevents('DroidMythicTrialCleared')
-        mq.doevents('DroidMythicSiegeCleared')
-        -- These two events match every chat line. Discard them when idle so the
-        -- pending queue cannot grow for the whole session.
-        if state.mythicRepeat and (state.mythicRepeat.phase == 'echo' or state.mythicRepeat.phase == 'enter') then
-            mq.doevents('DroidMythicOffer')
-        elseif mq.flushevents then
-            mq.flushevents('DroidMythicOffer')
-        end
-        if state.mythicLaunch and (state.mythicLaunch.phase == 'echo' or state.mythicLaunch.phase == 'start') then
-            mq.doevents('DroidMythicSiegeOffer')
-        elseif mq.flushevents then
-            mq.flushevents('DroidMythicSiegeOffer')
+        if state.mythicsRequested then
+            mq.doevents('DroidCrawlStatus')
+            mq.doevents('DroidCrawlTaskUpdated')
+            mq.doevents('DroidMythicCleared')
+            mq.doevents('DroidMythicTrialCleared')
+            mq.doevents('DroidMythicSiegeCleared')
+            -- These two events match every chat line. Discard them when idle so the
+            -- pending queue cannot grow for the whole session.
+            if state.mythicRepeat and (state.mythicRepeat.phase == 'echo' or state.mythicRepeat.phase == 'enter') then
+                mq.doevents('DroidMythicOffer')
+            elseif mq.flushevents then
+                mq.flushevents('DroidMythicOffer')
+            end
+            if state.mythicLaunch and (state.mythicLaunch.phase == 'echo' or state.mythicLaunch.phase == 'start') then
+                mq.doevents('DroidMythicSiegeOffer')
+            elseif mq.flushevents then
+                mq.flushevents('DroidMythicSiegeOffer')
+            end
         end
         local holdingDeath = checkDroidBotDeathHold()
         if mq.TLO.Me.Zoning() then
@@ -18322,7 +18592,7 @@ local loopOk, loopError = xpcall(function()
             handleHuntEnabledSideEffects()
             syncMQ2MeleeForHunt()
             updateProgressMetrics(false)
-            pulseAutoAASpend(now)
+            if config.autoAASpend or state.aaCatalogRequest or state.aaSpending then pulseAASpendingSafely(now) end
             if now - (state.lastSelfHealScan or 0) >= 100 then
                 state.lastSelfHealScan = now
                 local hp = tonumber(mq.TLO.Me.PctHPs()) or 0
@@ -18394,13 +18664,16 @@ local loopOk, loopError = xpcall(function()
             processActions()
             -- While clearing attackers, Hunt is on only to fight; Mythic steps must wait.
             if not pulseBazaarDefense() then
-                pulseDroidBotEpicFarm()
-                pulseRatQuestMythicRepeat()
-                pulseMythicCrawlQueue()
-                pulseMythicSiegeLaunch()
-                pulseMythicSiegeReturn()
-                pulseMythicSiegeQueue()
-                pulseMythicOvernightPipeline()
+                if DROID_EPIC_FARM then pulseDroidBotEpicFarm() end
+                if state.mythicsRequested then
+                    pulseRatQuestMythicRepeat()
+                    pulseMythicCrawlQueue()
+                    pulseMythicSiegeLaunch()
+                    pulseMythicSiegeReturn()
+                    pulseMythicSiegeQueue()
+                    pulseMythicOvernightPipeline()
+                end
+                pulseDroidBotIdleRecovery(mq.gettime())
             end
             if DROID_WAYSTONES then
                 mq.doevents('DroidWaystoneHint')
