@@ -53,6 +53,7 @@ function Return.new(mq, options)
     end
     local function stage(trip, name, timeout)
         trip.phase, trip.deadline = name, mq.gettime() + timeout
+        trip.phaseTimeout, trip.navProgress, trip.navPausedAt = timeout, nil, nil
         trip.nextPoll = mq.gettime() + 250
     end
 
@@ -506,6 +507,25 @@ function Return.new(mq, options)
             trip.resendHub = trip.phase == 'bazaar' or nil
             self.status = 'Killing attackers before Bazaar and Back.'
             return false
+        end
+        if trip.ownsNav then
+            local progress = trip.navProgress
+            if options.navPaused and options.navPaused() then
+                trip.navPausedAt = trip.navPausedAt or now
+                return true
+            end
+            if trip.navPausedAt then
+                trip.deadline = trip.deadline + now - trip.navPausedAt
+                trip.navPausedAt = nil
+            end
+            if options.navActive() then
+                local x, y, z = bazaarStairPosition()
+                if x and y and z and (not progress
+                    or (x - progress[1])^2 + (y - progress[2])^2 + (z - progress[3])^2 >= 1) then
+                    trip.navProgress = {x, y, z}
+                    trip.deadline = now + (trip.phaseTimeout or 45000)
+                end
+            end
         end
         if now >= trip.deadline then
             self:cancel('RatQuest return timed out. Last step: ' .. self.status)

@@ -59,7 +59,7 @@ function isDroidBotFeigning()
 end
 
 APP_NAME = 'Droid Bot'
-APP_VERSION = '0.6.35'
+APP_VERSION = '0.6.40'
 APP_TITLE = APP_NAME .. ' v' .. APP_VERSION
 APP_ECHO_PREFIX = '[' .. APP_NAME .. ']'
 
@@ -1626,6 +1626,7 @@ local function queueAction(action)
             elseif a.type == 'mq2meleeresume' then
                 return
             elseif a.type == 'bagvendorsell' then
+                if action.manual then a.manual = true end
                 return
             elseif a.type == 'bagvendortest' then
                 return
@@ -4834,7 +4835,6 @@ end
 
 function navigationStallDetected(route, now)
     local stallTimeout = tonumber(route.stallTimeoutMs) or 0
-    if stallTimeout <= 0 and not route.timeoutOnNoProgress then return false end
     local x, y, z = getMePosition()
     if not route.progressX
         or distance3d(route.progressX, route.progressY, route.progressZ, x, y, z) >= 1 then
@@ -4877,9 +4877,6 @@ function pollNavigation(route)
         if route.lastProgressAt then route.lastProgressAt = route.lastProgressAt + pauseMs end
         route.pausedAt = nil
     end
-    if not route.timeoutOnNoProgress and now - route.startedAt >= route.timeoutMs then
-        return false, 'MQ2Nav timed out.'
-    end
     local active = navigationActive()
     -- Chase restarts do not erase time spent standing still.
     if (active or route.progressX ~= nil) and navigationStallDetected(route, now) then
@@ -4890,7 +4887,7 @@ function pollNavigation(route)
         end, false) then rememberLockedDoorBlock() end
         return false, string.format('MQ2Nav stalled: no movement for %.1fs.', route.stallTimeoutMs / 1000)
     end
-    if route.timeoutOnNoProgress and now - (route.lastProgressAt or route.startedAt) >= route.timeoutMs then
+    if now - (route.lastProgressAt or route.startedAt) >= route.timeoutMs then
         return false, 'MQ2Nav timed out without movement.'
     end
     if active then
@@ -4922,7 +4919,7 @@ function finishNavigation(route, arrived, reason)
     return arrived, reason, arrived
 end
 
-function runNavigation(cmd, arrival, timeoutMs, keepGoing, onResult, chase, timeoutOnNoProgress)
+function runNavigation(cmd, arrival, timeoutMs, keepGoing, onResult, chase)
     local function result(arrived, reason)
         if onResult then onResult(arrived, reason, false) end
         return arrived, reason, false
@@ -4948,7 +4945,6 @@ function runNavigation(cmd, arrival, timeoutMs, keepGoing, onResult, chase, time
         arrival = arrival,
         keepGoing = keepGoing,
         retryCommand = chase and cmd or nil,
-        timeoutOnNoProgress = timeoutOnNoProgress,
         onResult = onResult,
         zoneKey = currentZoneKey(),
         mode = selectedMovementMode(),
@@ -4998,7 +4994,7 @@ function navToTargetId(targetId, stopDist, timeoutMs, keepGoing, onResult, chase
         local distance = tonumber(spawn.Distance3D() or spawn.Distance())
         local inRange = distance ~= nil and distance <= stopDist + 0.5
         return inRange and safeCall(function() return spawn.LineOfSight() end, nil) ~= false, true
-    end, timeoutMs, keepGoing, onResult, chase, true)
+    end, timeoutMs, keepGoing, onResult, chase)
 end
 
 function navToXYZ(x, y, z, stopDist, timeoutMs, keepGoing, onResult)
@@ -7187,8 +7183,8 @@ local function merchantWindowOpen()
 end
 
 function bagVendorSaleCanContinue(trip, vendorId)
-    if not state.running or not config.bagVendorEnabled or mq.TLO.Me.Zoning() or isDroidBotFeigning()
-        or not trip or currentZoneKey() ~= trip.vendorZone then return false end
+    if not state.running or not trip or (not trip.manual and not config.bagVendorEnabled)
+        or mq.TLO.Me.Zoning() or isDroidBotFeigning() or currentZoneKey() ~= trip.vendorZone then return false end
     if vendorId and tonumber(mq.TLO.Target.ID()) ~= vendorId then return false end
     preemptiveHealScan()
     return not mq.TLO.Me.Combat() and not healIsPending() and next(huntAggroIds()) == nil
@@ -7331,7 +7327,7 @@ end
 function finishBagVendorTrip(returnedHome)
     local trip = state.bagVendorTrip
     if not trip then return end
-    if trip.huntWasOn and returnedHome and state.running and config.bagVendorEnabled
+    if trip.huntWasOn and returnedHome and state.running and (trip.manual or config.bagVendorEnabled)
         and config.bagVendorResumeHuntAfterSell and config.botMode == 'Hunt' then
         state.huntStartZoneId = currentZoneId()
         config.huntEnabled = true
@@ -7380,6 +7376,161 @@ function advanceBagVendorReturn()
     end
 end
 
+function recordBagVendorSale(trip, status)
+    state.bagVendorTrips = (tonumber(state.bagVendorTrips or 0) or 0) + 1
+    state.bagVendorLastTripTime = os.time()
+    bumpMetric('bagVendorTrips')
+    trip.sold = true
+    state.bagVendorStatus = status
+end
+
+function sellArmariumBagItems(trip)
+    local function canSell()
+        return merchantWindowOpen() and bagVendorSaleCanContinue(trip)
+            and epicCursorId() <= 0 and not epicWindowOpen('ConfirmationDialogBox')
+            and not epicWindowOpen('QuantityWnd') and not sellWindowOpen()
+    end
+    local packBase = tonumber(safeCall(function() return mq.TLO.InvSlot('pack1').ID() end, nil))
+    if not packBase then
+        state.bagVendorStatus = 'Cannot identify the inventory pack slots.'
+        return
+    end
+
+    local sold, skipped = 0, 0
+    for _, bag in ipairs(scanBags()) do
+        if bagIsSelected(bag.slot) and bag.used > 0 and canSell() then
+            local pack = 'pack' .. (bag.slot - packBase + 1)
+            local wasOpen = epicWindowOpen(pack)
+            if not wasOpen then
+                mq.cmdf('/nomodkey /itemnotify %s rightmouseup', pack)
+                mq.delay(1200, function() return epicWindowOpen(pack) or not canSell() end)
+            end
+            if epicWindowOpen(pack) then
+                for sub = 1, bag.capacity do
+                    if not canSell() or not bagIsSelected(bag.slot) then break end
+                    local function item()
+                        return mq.TLO.Me.Inventory(bag.slot).Item(sub)
+                    end
+                    local stack = safeCall(function()
+                        local entry = item()
+                        local entryId = tonumber(entry.ID())
+                        if entryId and entryId > 0 and entry.NoDrop() == false
+                            and (tonumber(entry.Container()) or 0) == 0 then
+                            return {id = entryId, quantity = math.max(1, tonumber(entry.Stack()) or 1)}
+                        end
+                    end, nil)
+                    if stack then
+                        local id, qty = stack.id, stack.quantity
+                        local function selected()
+                            return safeCall(function()
+                                local entry = mq.TLO.Merchant.SelectedItem
+                                return tonumber(entry.ID()) == id and tonumber(entry.ItemSlot()) == bag.slot
+                                    and tonumber(entry.ItemSlot2()) == sub - 1
+                            end, false) == true
+                        end
+                        if not selected() then
+                            mq.cmdf('/nomodkey /itemnotify in %s %d leftmouseup', pack, sub)
+                            mq.delay(700, function() return selected() or not canSell() end)
+                        end
+                        local enabled = safeCall(function()
+                            return mq.TLO.Window(config.bagVendorMerchantWindow or 'MerchantWnd').Child('MW_Sell_Button').Enabled()
+                        end, false)
+                        if canSell() and selected() and enabled == true
+                            and tonumber(safeCall(function() return item().ID() end, nil)) == id then
+                            local function saleChanged()
+                                return safeCall(function()
+                                    local entry = item()
+                                    return tonumber(entry.ID()) ~= id or (tonumber(entry.Stack()) or 1) < qty
+                                end, false) == true
+                            end
+                            state.bagVendorStatus = 'Selling items from selected bags.'
+                            mq.TLO.Merchant.Sell(tostring(qty))()
+                            mq.delay(1500, function() return saleChanged() or not canSell() end)
+                            if saleChanged() then sold = sold + 1 else skipped = skipped + 1 end
+                        else
+                            skipped = skipped + 1
+                        end
+                    end
+                end
+            end
+            if not wasOpen and epicWindowOpen(pack) and epicCursorId() <= 0 and not mq.TLO.Me.Zoning() then
+                mq.cmdf('/nomodkey /itemnotify %s rightmouseup', pack)
+            end
+        end
+    end
+    if sold > 0 then
+        recordBagVendorSale(trip, string.format('Sold from %d bag slot%s%s.', sold, sold == 1 and '' or 's',
+            skipped > 0 and string.format(' (%d unconfirmed)', skipped) or ''))
+    elseif epicCursorId() > 0 then
+        state.bagVendorStatus = 'Sale interrupted by an item on the cursor.'
+    elseif not canSell() then
+        state.bagVendorStatus = 'Sale interrupted before an item was sold.'
+    else
+        state.bagVendorStatus = 'No items could be sold from the selected bags.'
+    end
+end
+
+function sellWatchedBags(trip, vendorId)
+    local function canConfirm()
+        return merchantWindowOpen() and bagVendorSaleCanContinue(trip, vendorId)
+    end
+    local freeBefore = selectedBagSlotTotals(scanBags())
+    if not clickSellAll(canConfirm) then return end
+    local freeAfter = selectedBagSlotTotals(scanBags())
+    if freeAfter <= freeBefore then
+        state.bagVendorStatus = 'Sale unconfirmed: no watched slots were freed.'
+        return
+    end
+    recordBagVendorSale(trip, 'Sold.')
+end
+
+function runArmariumVendorSale(origin, manual)
+    if (tonumber(safeCall(function() return mq.TLO.FindItemCount('=Armarium')() end, 0)) or 0) <= 0 then
+        state.bagVendorStatus = 'Vendor Sell needs an Armarium in your inventory.'
+        state.bagVendorRetryAt = mq.gettime() + 60000
+        return
+    end
+    if merchantWindowOpen() or sellWindowOpen() then
+        state.bagVendorStatus = 'Sale waiting for the existing merchant or confirmation window to close.'
+        state.bagVendorRetryAt = mq.gettime() + 5000
+        return
+    end
+
+    state.bagVendorBusy = true
+    local sale = {vendorZone = origin, manual = manual}
+    local requested = false
+    local ok, err = pcall(function()
+        if not bagVendorSaleCanContinue(sale) then
+            state.bagVendorStatus = 'Armarium sale interrupted before opening the merchant.'
+            return
+        end
+        state.bagVendorStatus = 'Opening the Armarium merchant.'
+        requested = true
+        -- This is the RatQuest chat command sent by the Dimensional Vault Merchant button.
+        mq.cmd('/say #vault_merchant')
+        mq.delay(tonumber(config.bagVendorMerchantOpenWaitMs) or 8000, function()
+            return merchantWindowOpen() or not bagVendorSaleCanContinue(sale)
+        end)
+        if not bagVendorSaleCanContinue(sale) then
+            state.bagVendorStatus = 'Armarium sale interrupted.'
+        elseif not merchantWindowOpen() then
+            state.bagVendorStatus = 'The Armarium merchant did not open.'
+        else
+            sellArmariumBagItems(sale)
+        end
+    end)
+    if requested and currentZoneKey() == origin then
+        local closed, closeError = pcall(closeVendorMerchant)
+        if ok and not closed then ok, err = false, closeError end
+    end
+    state.bagVendorBusy = false
+    if not ok then
+        state.bagVendorStatus = 'Armarium sale error.'
+        echoStatus('error', 'Vendor Sell: %s', tostring(err))
+    end
+    if not sale.sold then state.bagVendorRetryAt = mq.gettime() + 60000 end
+end
+
 function completeBagVendorDeparture(arrived, reason)
     local trip = state.bagVendorTrip
     if not trip then return end
@@ -7393,7 +7544,7 @@ function completeBagVendorDeparture(arrived, reason)
     trip.vendorZone = currentZoneKey()
     trip.returnPending = true
     local ok, err = pcall(function()
-        if not config.bagVendorEnabled then
+        if not trip.manual and not config.bagVendorEnabled then
             state.bagVendorStatus = 'Sale skipped: Vendor Sell was disabled.'
             return
         end
@@ -7412,22 +7563,7 @@ function completeBagVendorDeparture(arrived, reason)
             state.bagVendorStatus = 'Sale skipped: merchant did not open or approach was interrupted.'
             return
         end
-        local function canConfirm()
-            return merchantWindowOpen() and bagVendorSaleCanContinue(trip, vendorId)
-        end
-        local freeBefore = selectedBagSlotTotals(scanBags())
-        if not clickSellAll(canConfirm) then return end
-        local freeAfter = selectedBagSlotTotals(scanBags())
-        if freeAfter <= freeBefore then
-            state.bagVendorStatus = 'Sale unconfirmed: no watched slots were freed.'
-            return
-        end
-
-        state.bagVendorTrips = (tonumber(state.bagVendorTrips or 0) or 0) + 1
-        state.bagVendorLastTripTime = os.time()
-        bumpMetric('bagVendorTrips')
-        trip.sold = true
-        state.bagVendorStatus = 'Sold.'
+        sellWatchedBags(trip, vendorId)
     end)
 
     if trip.openingMerchant then closeVendorMerchant() end
@@ -7440,7 +7576,7 @@ function completeBagVendorDeparture(arrived, reason)
 end
 
 function bagVendorCanDepart()
-    if state.mythicHunt then
+    if state.mythicHunt and not state.ratQuestModules then
         state.bagVendorStatus = 'Sell trip waiting for Mythic Hunt to finish.'
         return false
     end
@@ -7455,14 +7591,26 @@ function bagVendorCanDepart()
     return true
 end
 
-local function runBagVendorSellCycle()
-    if state.bagVendorBusy or not config.bagVendorEnabled or not bagVendorCanDepart() or not bagVendorAAReady() then return end
+local function runBagVendorSellCycle(manual)
+    if state.bagVendorBusy then
+        state.bagVendorStatus = 'A vendor sale is already running.'
+        return
+    end
+    if (not manual and not config.bagVendorEnabled) or not bagVendorCanDepart() then return end
+    if not state.ratQuestModules and not bagVendorAAReady() then return end
     local free, _, selectedCount = selectedBagSlotTotals(scanBags())
     local threshold = tonumber(config.bagVendorFreeSlotThreshold) or 4
-    if selectedCount == 0 or free > threshold then return end
+    if selectedCount == 0 or (not manual and free > threshold) then return end
     local origin = currentZoneKey()
-    if not origin then return end
-    state.bagVendorTrip = {origin = origin, huntWasOn = config.huntEnabled == true}
+    if not origin then
+        state.bagVendorStatus = 'Sale waiting for the current zone to load.'
+        return
+    end
+    if state.ratQuestModules then
+        runArmariumVendorSale(origin, manual)
+        return
+    end
+    state.bagVendorTrip = {origin = origin, huntWasOn = config.huntEnabled == true, manual = manual}
     state.bagVendorBusy = true
 
     if config.bagVendorPauseHuntWhileSelling and config.huntEnabled then
@@ -7498,7 +7646,7 @@ local function checkBagVendor()
     local threshold = tonumber(config.bagVendorFreeSlotThreshold or 4) or 4
     if free <= threshold then
         if not bagVendorCanDepart() then return end
-        if not bagVendorAAReady() then
+        if not state.ratQuestModules and not bagVendorAAReady() then
             state.bagVendorStatus = string.format('Bags full (%d free) - AA in %ds.', free, bagVendorAACooldownRemaining())
             return
         end
@@ -7580,7 +7728,7 @@ function dispatchAction(action)
     elseif action.type == 'mq2meleeresume' then
         if not shouldKeepMQ2MeleeOffForHunt() then resumeMQ2Melee() end
     elseif action.type == 'bagvendorsell' then
-        runBagVendorSellCycle()
+        runBagVendorSellCycle(action.manual)
     elseif action.type == 'bagvendortest' then
         bagVendorTestSellClick()
     elseif action.type == 'emubot' then
@@ -10224,10 +10372,102 @@ end
 
 -- Bazaar and Back cannot be used under attack. When combat is off, turn Hunt on
 -- with new pulls paused until everything on XTarget is dead.
+function beginBazaarFeignEscape()
+    if not DROID_RATQUEST_RETURN or state.bazaarEscape then return false end
+    local count = 0
+    for _ in pairs(huntAggroIds()) do count = count + 1 end
+    if count < 4 then return false end
+    local command, _, timeout = readyHuntFeignCommand()
+    if not command then return false end
+    local now = mq.gettime()
+    local started = state.bazaarDefense and state.bazaarDefense.started or now
+    if state.bazaarDefense then
+        state.bazaarDefense = nil
+        config.huntEnabled, state.huntPullsPaused = false, false
+    end
+    state.bazaarEscape = {started = started, nextAction = now + (timeout or 1500), phase = 'feign'}
+    if state.pendingNavRoute then
+        finishNavigation(state.pendingNavRoute, false, 'Navigation cancelled: feigning for Bazaar travel.')
+    elseif navigationActive() then
+        stopNavigation()
+    end
+    releaseHuntStick()
+    clearActionQueue()
+    mq.cmd('/attack off')
+    if isCasting() then mq.TLO.Me.StopCast() end
+    mq.cmd(command)
+    state.huntStatus = 'Feigning to escape the train.'
+    return true
+end
+
+function pulseBazaarFeignEscape()
+    local escape = state.bazaarEscape
+    if not escape then
+        return state.bazaarDefense and beginBazaarFeignEscape() or false
+    end
+    local now = mq.gettime()
+    if safeCall(function() return mq.TLO.Zone.ShortName() end, '') == 'bazaar' then
+        state.bazaarEscape = nil
+        local trip = DROID_RATQUEST_RETURN and DROID_RATQUEST_RETURN.trip
+        if trip and trip.deadline then trip.deadline = trip.deadline + now - escape.started end
+        for _, key in ipairs({'mythicRepeat', 'mythicSiegeReturn', 'mythicLaunch'}) do
+            local step = state[key]
+            if step and step.deadline then step.deadline = step.deadline + now - escape.started end
+        end
+        return false
+    end
+
+    local feigned = isDroidBotFeigning()
+    local aggro = next(huntAggroIds()) ~= nil
+    if feigned then
+        if escape.attempted and aggro then
+            escape.clearSince = nil
+            state.huntStatus = 'Feigned: waiting for the train to lose aggro.'
+            return true
+        end
+        if escape.attempted then
+            escape.clearSince = escape.clearSince or now
+            if now - escape.clearSince < 3000 then return true end
+        end
+    elseif now < escape.nextAction then
+        return true
+    elseif aggro then
+        local command, _, timeout = readyHuntFeignCommand()
+        if command then
+            if isCasting() then mq.TLO.Me.StopCast() end
+            escape.phase, escape.nextAction = 'feign', now + (timeout or 1500)
+            mq.cmd(command)
+            return true
+        end
+        if escape.phase == 'feign' then
+            state.bazaarEscape = nil
+            return false
+        end
+        state.huntStatus = 'Bazaar escape interrupted. Waiting to feign again.'
+        escape.nextAction = now + 500
+        return true
+    elseif isCasting() then
+        return true
+    end
+
+    if bagVendorAACooldownRemaining() > 0 or bazaarAABlocked() then
+        state.huntStatus = 'Waiting for Bazaar and Back to be ready.'
+        return true
+    end
+    if feigned then mq.cmd('/stand') end
+    escape.attempted, escape.phase, escape.nextAction = true, 'bazaar', now + 2500
+    escape.clearSince = nil
+    state.bagVendorLastAAUse = os.time()
+    state.huntStatus = 'Escaping to the Bazaar.'
+    mq.cmd('/alt activate 331')
+    return true
+end
+
 function bazaarNeedsCombatClear()
     if safeCall(function() return mq.TLO.Zone.ShortName() end, '') == 'bazaar' then return false end
     if state.bazaarDefense then return true end
     if next(huntAggroIds()) == nil then return false end
+    if state.bazaarEscape or beginBazaarFeignEscape() then return true end
     if config.huntEnabled or isDroidBotFeigning() then return true end
     if config.droidAssistEnabled then
         config.droidAssistEnabled = false
@@ -10270,7 +10510,7 @@ end
 
 function stopHealthWatchMode(message, suppressAutoSit)
     if state.mythicCrawlQueue then state.mythicCrawlQueue.interrupted = nil end
-    state.bazaarDefense = nil
+    state.bazaarDefense, state.bazaarEscape = nil, nil
     if state.huntOffMeshUnstick then stopHuntOffMeshUnstick() end
     state.huntOffMeshCandidate, state.huntOffMeshAttempts = nil, 0
     state.huntStandoffPoints = nil
@@ -10489,7 +10729,9 @@ function drawBagVendorTab(spells, busy)
     -- Live status line.
     wrappedTextColored(0.85, 0.75, 0.15, 1.0, 'Status: ' .. tostring(state.bagVendorStatus or 'Idle'))
     local cdRemain = bagVendorAACooldownRemaining()
-    if cdRemain > 0 then
+    if state.ratQuestModules then
+        ImGui.TextDisabled('Merchant  Armarium')
+    elseif cdRemain > 0 then
         wrappedTextColored(0.85, 0.55, 0.25, 1.0, string.format('Bazaar-and-Back AA cooldown: %ds remaining', cdRemain))
     else
         wrappedTextColored(0.35, 0.78, 0.42, 1.0, 'Bazaar-and-Back AA: ready')
@@ -10570,9 +10812,9 @@ function drawBagVendorTab(spells, busy)
     if collapsible('Manual Controls') then
         local canTrip = (selectedCount > 0)
         if not canTrip then ImGui.BeginDisabled() end
-        if ImGui.Button('Sell Now (full bazaar trip)', -1, 0) then
-            if bagVendorAAReady() then
-                queueAction({ type = 'bagvendorsell' })
+        if ImGui.Button(state.ratQuestModules and 'Sell Now (Armarium)' or 'Sell Now (full bazaar trip)', -1, 0) then
+            if state.ratQuestModules or bagVendorAAReady() then
+                queueAction({ type = 'bagvendorsell', manual = true })
                 state.bagVendorStatus = 'Manual sell trip queued.'
             else
                 state.bagVendorStatus = string.format('AA on cooldown (%ds). Try again soon.', bagVendorAACooldownRemaining())
@@ -10596,25 +10838,27 @@ function drawBagVendorTab(spells, busy)
         wrappedTextColored(0.60, 0.60, 0.60, 1.0,
             'Counts free slots across only the bags you selected (green). Trip starts when at or below this number.')
 
-        config.bagVendorAACooldownSec = track(
-            ImGui.SliderInt('Bazaar-and-Back AA cooldown (sec)', config.bagVendorAACooldownSec, 120, 300),
-            config.bagVendorAACooldownSec)
-        config.bagVendorAACooldownBufferSec = track(
-            ImGui.SliderInt('Return safety buffer (sec)', config.bagVendorAACooldownBufferSec, 0, 60),
-            config.bagVendorAACooldownBufferSec)
-        wrappedTextColored(0.60, 0.60, 0.60, 1.0,
-            'Server enforces 2 minutes (120s) on /alt activate 331. The buffer prevents the return trip from firing a few seconds early.')
+        if not state.ratQuestModules then
+            config.bagVendorAACooldownSec = track(
+                ImGui.SliderInt('Bazaar-and-Back AA cooldown (sec)', config.bagVendorAACooldownSec, 120, 300),
+                config.bagVendorAACooldownSec)
+            config.bagVendorAACooldownBufferSec = track(
+                ImGui.SliderInt('Return safety buffer (sec)', config.bagVendorAACooldownBufferSec, 0, 60),
+                config.bagVendorAACooldownBufferSec)
+            wrappedTextColored(0.60, 0.60, 0.60, 1.0,
+                'Server enforces 2 minutes (120s) on /alt activate 331. The buffer prevents the return trip from firing a few seconds early.')
 
-        config.bagVendorPauseHuntWhileSelling = track(
-            ImGui.Checkbox('Pause hunting during the sell trip##bvpause', config.bagVendorPauseHuntWhileSelling),
-            config.bagVendorPauseHuntWhileSelling)
-        config.bagVendorResumeHuntAfterSell = track(
-            ImGui.Checkbox('Resume hunting after returning##bvresume', config.bagVendorResumeHuntAfterSell),
-            config.bagVendorResumeHuntAfterSell)
+            config.bagVendorPauseHuntWhileSelling = track(
+                ImGui.Checkbox('Pause hunting during the sell trip##bvpause', config.bagVendorPauseHuntWhileSelling),
+                config.bagVendorPauseHuntWhileSelling)
+            config.bagVendorResumeHuntAfterSell = track(
+                ImGui.Checkbox('Resume hunting after returning##bvresume', config.bagVendorResumeHuntAfterSell),
+                config.bagVendorResumeHuntAfterSell)
+        end
     end
 
     -- ---- Vendor / merchant settings ----
-    if collapsible('Vendor Route') then
+    if not state.ratQuestModules and collapsible('Vendor Route') then
         config.bagVendorVendorName = track(
             ImGui.InputText('Vendor NPC name', config.bagVendorVendorName, 64),
             config.bagVendorVendorName)
@@ -14795,7 +15039,7 @@ function drawSettingsTab(pages)
                 'Global movement engine for hunting, assist catch-up, vendor travel, and follower relay. Rwarp is disabled.')
 
             config.navStopDistance = track(settingsSliderInt('MQ2Nav stop distance', 'settings_navstopdist', config.navStopDistance, 1, 100), config.navStopDistance)
-            config.navTimeoutMs = track(settingsSliderInt('MQ2Nav timeout (ms)', 'settings_navtimeout', config.navTimeoutMs, 1000, 60000), config.navTimeoutMs)
+            config.navTimeoutMs = track(settingsSliderInt('MQ2Nav no-progress timeout (ms)', 'settings_navtimeout', config.navTimeoutMs, 1000, 60000), config.navTimeoutMs)
             config.navStallTimeoutMs = track(settingsSliderInt('MQ2Nav no-movement timeout (0 = off)', 'settings_navstall', config.navStallTimeoutMs, 0, 30000), config.navStallTimeoutMs)
             if state.pendingNavRoute then
                 local elapsed = (mq.gettime() - state.pendingNavRoute.startedAt) / 1000
@@ -18608,6 +18852,8 @@ local loopOk, loopError = xpcall(function()
         elseif holdingDeath then
             if DROID_RATQUEST_RETURN then DROID_RATQUEST_RETURN:pulse(true) end
             mq.delay(250)
+        elseif profilePath and profilePath == state.configProfilePath and pulseBazaarFeignEscape() then
+            mq.delay(100)
         elseif isDroidBotFeigning() then
             if not pollHuntFeignRecovery() and not state.feignHold then
                 state.feignHold = true
