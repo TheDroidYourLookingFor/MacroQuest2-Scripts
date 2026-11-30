@@ -59,7 +59,7 @@ function isDroidBotFeigning()
 end
 
 APP_NAME = 'Droid Bot'
-APP_VERSION = '0.6.32'
+APP_VERSION = '0.6.33'
 APP_TITLE = APP_NAME .. ' v' .. APP_VERSION
 APP_ECHO_PREFIX = '[' .. APP_NAME .. ']'
 
@@ -17274,7 +17274,7 @@ function pulseRatQuestMythicRepeat()
     if not cycle then return end
     if (not cycle.rotation and not config.ratQuestRepeatMythic) or config.huntEnabled then state.mythicRepeat = nil; return end
     local now = mq.gettime()
-    if now >= cycle.deadline then
+    if cycle.phase ~= 'leave' and now >= cycle.deadline then
         state.mythicRepeat = nil
         if cycle.rotation and state.mythicCrawlQueue then
             deferMythicCrawl(state.mythicCrawlQueue, cycle.title, 'Instance entry timed out. ' .. cycle.status)
@@ -17291,17 +17291,23 @@ function pulseRatQuestMythicRepeat()
     if cycle.phase == 'leave' then
         if zone == cycle.origin and (zone ~= cycle.base or inRatQuestCrawlExpedition(cycle.title)) then
             local confirm = mq.TLO.Window('ConfirmationDialogBox')
-            if not cycle.confirmedLeave and safeCall(function() return confirm.Open() end, false) then
+            if mq.TLO.Me.Combat() or next(huntAggroIds())
+                or (epicWindowOpen and epicWindowOpen('LootWnd'))
+                or (epicCursorId and epicCursorId() > 0) then return end
+            if safeCall(function() return confirm.Open() end, false) then
                 local prompt = tostring(safeCall(function() return confirm.Child('CD_TextOutput').Text() end, '') or ''):lower()
-                if prompt:find('expedition', 1, true)
+                if now >= (cycle.nextConfirmAt or 0) and prompt:find('expedition', 1, true)
                     and (prompt:find('quit', 1, true) or prompt:find('leave', 1, true)) then
-                    cycle.confirmedLeave = true
+                    cycle.nextConfirmAt = now + 30000
                     mq.cmd('/notify ConfirmationDialogBox CD_Yes_Button leftmouseup')
                 end
+            elseif now >= (cycle.nextExitAt or 0) then
+                cycle.nextExitAt = now + 30000
+                mq.cmd('/dzq')
             end
             return
         end
-        if zone ~= cycle.base then
+        if zone ~= cycle.base and not (cycle.rotation and zone:match(':0$')) then
             state.mythicRepeat = nil
             echoStatus('warn', 'Mythic repeat stopped outside the original crawl zone.')
             return
@@ -17319,7 +17325,7 @@ function pulseRatQuestMythicRepeat()
             return
         end
         if mq.flushevents then mq.flushevents('DroidMythicOffer') end
-        cycle.phase, cycle.status = 'echo', 'Looking for Echo of the Past.'
+        cycle.phase, cycle.status, cycle.deadline = 'echo', 'Looking for Echo of the Past.', now + 150000
     end
     if cycle.phase == 'enter' or cycle.phase == 'echo' then
         local sameZone = zone:match('^%d+:') == cycle.base:match('^%d+:')
@@ -17456,7 +17462,13 @@ function refreshMythicHunt()
         if not crawl or #crawl.objectives == 0 or crawl.incompleteRead then
             hunt.readFailedAt = hunt.readFailedAt or now
             hunt.pullHoldReason = 'Waiting for Mythic Crawl objectives to reload.'
-            if now - hunt.readFailedAt >= 5000 then
+            if hunt.kind == 'crawl' then
+                hunt.nextRead = now + 2000
+                if now - hunt.readFailedAt >= 30000 and now >= (hunt.nextReadWarning or 0) then
+                    hunt.nextReadWarning = now + 60000
+                    echoStatus('warn', 'Crawl objectives are unavailable. Keeping the Crawl active and retrying.')
+                end
+            elseif now - hunt.readFailedAt >= 5000 then
                 hunt.finishReason = reason or 'Mythic Hunt stopped: objectives could not be read.'
             end
         elseif crawl.unsupported then
@@ -17480,7 +17492,7 @@ function refreshMythicHunt()
                 if changed then state.huntRouteProbe = nil end
             end
             hunt.progress = crawl
-            hunt.readFailedAt, hunt.pullHoldReason = nil, nil
+            hunt.readFailedAt, hunt.nextReadWarning, hunt.pullHoldReason = nil, nil, nil
         end
     end
     if hunt.finishReason then
@@ -17523,10 +17535,11 @@ function refreshMythicHunt()
             hunt.pullHoldReason = (rotation and rotation.singleTitle) and 'Crawl complete. Waiting for combat to clear before leaving.'
                 or advanceRotation and 'Crawl complete. Waiting for combat to clear before advancing the queue.'
                 or 'Replay ready. Waiting for combat to clear before leaving.'
-            if next(huntAggroIds()) or isCasting() or healIsPending() or mq.TLO.Me.Combat() then return true end
+            if next(huntAggroIds()) or isCasting() or healIsPending() or mq.TLO.Me.Combat()
+                or (epicWindowOpen and epicWindowOpen('LootWnd')) or (epicCursorId and epicCursorId() > 0) then return true end
             stopHealthWatchMode(nil)
             state.mythicRepeat = {title = hunt.title, origin = hunt.zoneKey, base = base .. ':0', rotation = rotation ~= nil and rotation ~= false,
-                phase = 'leave', deadline = now + 150000, status = 'Leaving the cleared expedition.'}
+                phase = 'leave', deadline = now + 150000, nextExitAt = now + 30000, status = 'Leaving the cleared expedition.'}
             mq.cmd('/dzq')
             return false
         end
