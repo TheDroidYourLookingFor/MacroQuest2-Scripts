@@ -150,7 +150,7 @@ function Return.new(mq, options)
         return true
     end
 
-    local startTravelWalk
+    local startTravelWalk, recoverTravelCrossing
 
     -- One use of Bazaar and Back can be interrupted or ignored, so try up to three times.
     local function retryHubTravel(trip, now)
@@ -204,8 +204,10 @@ function Return.new(mq, options)
         end
         local trip = {
             travel = {arrived = destination.arrived, finish = finish, names = destination.names,
-                rank = destination.rank, route = destination.route, stableWaypoints = destination.stableWaypoints},
-            continent = destination.continent, waypoint = destination.names[1], hubCommand = hubCommand, beforeHubTravel = beforeHubRetry,
+                rank = destination.rank, route = destination.route, stableWaypoints = destination.stableWaypoints,
+                crossingApproach = destination.crossingApproach},
+            mapStarted = not onFoot,
+            continent = destination.continent, waypoint = destination.names[1], hubCommand = hubCommand, beforeHubTravel = beforeHubRetry or beforeHubTravel,
         }
         self.trip = trip
         if onFoot then
@@ -226,12 +228,12 @@ function Return.new(mq, options)
         return true
     end
 
-    function self:begin(zone, mythicTitle, checkpoint, epicFarm)
+    function self:begin(zone, mythicTitle, checkpoint, epicFarm, recoverStuck)
         local settings = options.settings()
-        if self.trip or not settings.enabled then return false end
+        if self.trip or (not settings.enabled and not recoverStuck) then return false end
         local _, instance = tostring(zone):match('^(%d+):(%d+)$')
         local inInstance = instance and tonumber(instance) > 0
-        if not inInstance and not epicFarm then
+        if not inInstance and not epicFarm and not recoverStuck then
             self.status = 'Expedition return requires an active instance.'
             options.message('warn', self.status)
             return false
@@ -245,13 +247,39 @@ function Return.new(mq, options)
             zone = zone,
             needsEcho = inInstance,
             epicOpenWorld = (not inInstance and epicFarm == true) or nil,
+            stuckOpenWorld = recoverStuck and not inInstance,
             waypoint = inInstance and 'Expedition' or 'Epic Farm',
             mythicTitle = mythicTitle,
             checkpoint = checkpoint,
             epicFarm = epicFarm,
         }
-        stage(self.trip, 'respawn', 90000)
-        self.status = 'Waiting for the Bind Location respawn option.'
+        self.trip.recoverStuck = recoverStuck
+        if recoverStuck then
+            stage(self.trip, 'expeditionHub', 150000)
+            self.status = 'Recovering the active Crawl through the Bazaar.'
+        else
+            stage(self.trip, 'respawn', 90000)
+            self.status = 'Waiting for the Bind Location respawn option.'
+        end
+        return true
+    end
+
+    function self:beginAssignedCrawl(title, stillAssigned, expectedArrival)
+        if self.trip or not options.expedition then return false end
+        local trip = {needsEcho = true, mythicTitle = title, waypoint = 'Assigned Expedition',
+            stillAssigned = stillAssigned, expectedArrival = expectedArrival}
+        self.trip = trip
+        if read(function() return mq.TLO.Zone.ShortName() end) == 'bazaar' then
+            if open(window('WaypointsWnd')) then
+                stage(trip, 'waypoint', 45000)
+            else
+                stage(trip, 'door', 45000)
+                mq.cmd('/doortarget IT20015')
+            end
+        else
+            stage(trip, 'expeditionHub', 150000)
+        end
+        self.status = 'Returning to the assigned Crawl via Travel to Expedition.'
         return true
     end
 
@@ -301,6 +329,21 @@ function Return.new(mq, options)
     local function waypointSig(waypoints)
         local n = tonumber(read(function() return waypoints.Items() end)) or 0
         return string.format('%d:%s:%s', n, tostring(rowText(waypoints, 1) or ''), tostring(rowText(waypoints, n) or ''))
+    end
+
+    function self:preflightWaypoint(destination)
+        if not waypointCatalog or not destination.rank then return nil, 'Magic Map availability not yet checked' end
+        local current = read(function() return mq.TLO.Zone.ShortName() end)
+        local unverified
+        for _, entry in ipairs(waypointCatalog) do
+            local short, hops = destination.rank(entry.label)
+            if hops and short ~= current then
+                if entry.locked == false then return true, 'Unlocked Magic Map waypoint: ' .. entry.label end
+                if entry.locked == nil then unverified = entry.label end
+            end
+        end
+        if unverified then return nil, 'Waypoint unlock unverified: ' .. unverified end
+        return false, 'No unlocked Magic Map waypoint in the cached scan'
     end
 
     local function rankWaypointCatalog(trip, catalog)
@@ -436,10 +479,39 @@ function Return.new(mq, options)
         notify('WaypointsWnd', 'SelectedWaypointButton', 'leftmouseup')
     end
 
+    recoverTravelCrossing = function(trip, reason, unreachable)
+        if not trip.travel.crossingApproach then self:cancel(reason); return false end
+        if trip.forward then mq.cmd('/keypress forward'); trip.forward = nil end
+        if trip.ownsNav and options.navActive() then mq.cmd('/nav stop') end
+        trip.ownsNav = nil
+        local edge = trip.walkEdge
+        trip.walkRetries = trip.walkRetries or {}
+        trip.walkBlocked = trip.walkBlocked or {}
+        if edge then
+            local attempts = (trip.walkRetries[edge] or 0) + 1
+            trip.walkRetries[edge] = attempts
+            if unreachable or attempts >= 2 then trip.walkBlocked[edge] = true end
+            trip.walkEdge = nil
+            stage(trip, 'walkStart', 30000)
+            self.status = (trip.walkBlocked[edge] and 'Trying another exit. ' or 'Retrying crossing. ') .. reason
+            options.message('warn', self.status)
+            return true
+        end
+        if not trip.mapStarted and trip.hubCommand and trip.hubCommand ~= '' then
+            trip.mapStarted = true
+            stage(trip, 'expeditionHub', 150000)
+            self.status = 'No usable overland crossing. Trying the Bazaar Magic Map.'
+            options.message('warn', self.status)
+            return true
+        end
+        self:cancel(reason)
+        return false
+    end
+
     startTravelWalk = function(trip, zone)
-        local edge = trip.travel.route and trip.travel.route()
+        local edge = trip.travel.route and trip.travel.route(trip.walkBlocked)
         if not edge then
-            self:cancel('No mapped route from the arrival zone to the destination.')
+            recoverTravelCrossing(trip, 'No mapped route from the arrival zone to the destination.')
             return
         end
         if options.navActive() or (options.navPaused and options.navPaused()) then
@@ -461,7 +533,11 @@ function Return.new(mq, options)
             return
         end
         local navX, navY, navZ, navDist = edge[3], edge[4], edge[5], 2
-        if edge.zx and edge.zy and edge.zz then
+        if trip.travel.crossingApproach then
+            navX, navY, navZ, navDist = trip.travel.crossingApproach(edge, function(command)
+                return read(function() return mq.TLO.Navigation.PathExists(command)() end)
+            end)
+        elseif edge.zx and edge.zy and edge.zz then
             local zCmd = string.format('locxyz %.3f %.3f %.3f', edge.zx, edge.zy, edge.zz)
             if read(function() return mq.TLO.Navigation.MeshLoaded() end) ~= false
                 and read(function() return mq.TLO.Navigation.PathExists(zCmd)() end) == true then
@@ -471,7 +547,8 @@ function Return.new(mq, options)
         local cmd = string.format('locxyz %.3f %.3f %.3f', navX, navY, navZ)
         if read(function() return mq.TLO.Navigation.MeshLoaded() end) == false
             or read(function() return mq.TLO.Navigation.PathExists(cmd)() end) == false then
-            self:cancel('MQ2Nav cannot reach the mapped exit to ' .. edge[2] .. '.')
+            trip.walkEdge = edge
+            recoverTravelCrossing(trip, 'MQ2Nav cannot reach the mapped exit to ' .. edge[2] .. '.', true)
             return
         end
         trip.walkEdge, trip.walkOrigin, trip.ownsNav = edge, zone, true
@@ -494,7 +571,7 @@ function Return.new(mq, options)
             self:cancel('Stopped walking the Bazaar stairs after an interruption.')
             return false
         end
-        if not trip.travel and not options.settings().enabled then
+        if not trip.travel and not trip.recoverStuck and not trip.expectedArrival and not options.settings().enabled then
             self:cancel()
             return false
         end
@@ -528,6 +605,9 @@ function Return.new(mq, options)
             end
         end
         if now >= trip.deadline then
+            if trip.travel and trip.travel.crossingApproach and (trip.phase == 'walk' or trip.phase == 'cross' or trip.phase == 'entrance') then
+                return recoverTravelCrossing(trip, 'No progress: ' .. self.status)
+            end
             self:cancel('RatQuest return timed out. Last step: ' .. self.status)
             return false
         end
@@ -578,15 +658,39 @@ function Return.new(mq, options)
         end
 
         if trip.phase == 'expeditionHub' then
+            if trip.travel and trip.beforeHubTravel then
+                local waiting = trip.beforeHubTravel()
+                if waiting then self.status = waiting; return true end
+            end
             stage(trip, 'bazaar', 45000)
             self.status = 'Traveling to the Bazaar Magic Map.'
             if options.onBazaarAA then options.onBazaarAA() end
-            mq.cmd('/alt act 331')
+            mq.cmd(trip.hubCommand or '/alt act 331')
+            return true
+        end
+
+        if trip.phase == 'stuckBack' then
+            if zone == trip.zone then
+                stage(trip, 'resume', 30000)
+                self.status = 'Back in the original Hunt zone.'
+            elseif read(function() return mq.TLO.Zone.ShortName() end) ~= 'bazaar' then
+                self:cancel('Bazaar and Back returned outside the original Hunt zone.')
+                return false
+            elseif now >= (trip.nextBack or 0) then
+                trip.nextBack = now + 15000
+                if options.onBazaarAA then options.onBazaarAA() end
+                mq.cmd('/alt act 331')
+            end
             return true
         end
 
         if trip.phase == 'bazaar' then
             if read(function() return mq.TLO.Zone.ShortName() end) == 'bazaar' then
+                if trip.stuckOpenWorld then
+                    stage(trip, 'stuckBack', 90000)
+                    self.status = 'Using Bazaar and Back to return to the Hunt zone.'
+                    return true
+                end
                 stage(trip, 'door', 20000)
                 mq.cmd('/doortarget IT20015')
                 self.status = 'Locating the Bazaar Magic Map.'
@@ -730,6 +834,13 @@ function Return.new(mq, options)
                 return self.trip ~= nil
             end
             if not trip.travel then
+                if trip.stillAssigned and not trip.stillAssigned() then
+                    self.status = 'Waiting for the assigned expedition to be confirmed.'
+                    return true
+                end
+                if trip.expectedArrival and not ensureSoloAutoAcceptMap(trip, wnd, 'Expedition return') then
+                    return self.trip ~= nil
+                end
                 if options.expedition and options.expedition.tryTravel(mq, wnd, trip) then
                     trip.departureZone = zone
                     stage(trip, 'expedition', 90000)
@@ -777,10 +888,13 @@ function Return.new(mq, options)
             self.status = 'Waiting for waypoint arrival.'
             notify('WaypointsWnd', 'SelectedWaypointButton', 'leftmouseup')
         elseif trip.phase == 'expedition' then
-            if zone == trip.zone then
+            local arrived = zone == trip.zone or
+                (trip.expectedArrival and zone ~= trip.departureZone and trip.expectedArrival(zone))
+            if arrived then
+                trip.zone = zone
                 stage(trip, 'resume', 30000)
                 self.status = 'Expedition reached the original instance.'
-            elseif zone ~= trip.departureZone then
+            elseif not trip.expectedArrival and zone ~= trip.departureZone then
                 self:cancel('Travel to Expedition arrived outside the original Hunt instance.')
                 return false
             end
@@ -907,6 +1021,9 @@ function Return.new(mq, options)
                 local gz = trip.navGoalZ or edge[5]
                 local dx, dy, dz = gx - x, gy - y, gz - z
                 if dx * dx + dy * dy > 2025 or math.abs(dz) > 95 then
+                    if trip.travel.crossingApproach then
+                        return recoverTravelCrossing(trip, 'MQ2Nav stopped before reaching the exit to ' .. edge[2] .. '.')
+                    end
                     trip.walkRetries = (trip.walkRetries or 0) + 1
                     if trip.walkRetries <= 3 then
                         startTravelWalk(trip, zone)

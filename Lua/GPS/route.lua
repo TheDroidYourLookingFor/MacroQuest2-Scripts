@@ -19,7 +19,7 @@ function GPS.usesBackup(route)
     return false
 end
 
-local function fewestHops(exits, start, goal, blocked, enabled, backups)
+local function fewestHops(exits, start, goal, blocked, enabled, backups, preferred)
     local queue, seen, previous = {start}, {[start] = true}, {}
     local head = 1
     while head <= #queue and not seen[goal] do
@@ -27,7 +27,7 @@ local function fewestHops(exits, start, goal, blocked, enabled, backups)
         head = head + 1
         for _, edge in ipairs(exits[zone] or {}) do
             if not seen[edge[2]] and not blocked[edge] and (not enabled or enabled(edge[2]))
-                and (backups or confirmed(edge, blocked)) then
+                and (backups or confirmed(edge, blocked) or (preferred and preferred[edge])) then
                 seen[edge[2]], previous[edge[2]] = true, edge
                 queue[#queue + 1] = edge[2]
             end
@@ -43,9 +43,9 @@ local function fewestHops(exits, start, goal, blocked, enabled, backups)
     return route
 end
 
-function GPS.path(exits, start, goal, blocked, enabled)
-    return fewestHops(exits, start, goal, blocked, enabled, false)
-        or fewestHops(exits, start, goal, blocked, enabled, true)
+function GPS.path(exits, start, goal, blocked, enabled, preferred)
+    return fewestHops(exits, start, goal, blocked, enabled, false, preferred)
+        or fewestHops(exits, start, goal, blocked, enabled, true, preferred)
 end
 
 local CROSSING_COST, UNKNOWN_WALK = 3000, 4000
@@ -57,12 +57,12 @@ end
 -- Least estimated walking distance. A leg is measured in a straight line from
 -- the arrival point (the exit leading back) to the next exit. origin is the
 -- player position {x, y, z} in the start zone, when known.
-local function leastWalk(exits, start, goal, blocked, enabled, origin, backups)
+local function leastWalk(exits, start, goal, blocked, enabled, origin, backups, preferred)
     if start == goal then return {} end
     local cost, previous, done, open = {}, {}, {}, {}
     local function usable(edge)
         return not blocked[edge] and (not enabled or enabled(edge[2]))
-            and (backups or confirmed(edge, blocked))
+            and (backups or confirmed(edge, blocked) or (preferred and preferred[edge]))
     end
     local function offer(edge, total, parent)
         if cost[edge] and cost[edge] <= total then return end
@@ -109,9 +109,9 @@ local function leastWalk(exits, start, goal, blocked, enabled, origin, backups)
     end
 end
 
-function GPS.shortest(exits, start, goal, blocked, enabled, origin)
-    return leastWalk(exits, start, goal, blocked, enabled, origin, false)
-        or leastWalk(exits, start, goal, blocked, enabled, origin, true)
+function GPS.shortest(exits, start, goal, blocked, enabled, origin, preferred)
+    return leastWalk(exits, start, goal, blocked, enabled, origin, false, preferred)
+        or leastWalk(exits, start, goal, blocked, enabled, origin, true, preferred)
 end
 
 local function countHops(exits, goal, blocked, enabled, backups)
@@ -196,6 +196,21 @@ local function addZoneGuideExits(path, names, exits)
     file:close()
 end
 
+-- These crossings require game-specific interaction on both travel clients.
+local crossingOverrides = {
+    {'trakanon', 'sebilis', -1573.18, -4764.19, -474.248, switch = 'HOWLER'},
+    {'westwastes', 'necropolis', 465.6, -2861.3, -200.5,
+        switch = 'ELECTMONU200', switchId = 57, stand = {428.04, -2872.21, -195.84}},
+}
+
+function GPS.crossingApproach(edge, pathExists)
+    if edge.zx and edge.zy and edge.zz
+        and pathExists(string.format('locxyz %.3f %.3f %.3f', edge.zx, edge.zy, edge.zz)) == true then
+        return edge.zx, edge.zy, edge.zz, 1
+    end
+    return edge[3], edge[4], edge[5], 2
+end
+
 function GPS.index(data, zoneGuidePath)
     local names, exits = {}, {}
     for _, row in ipairs(data.zones) do names[row[1]] = row[2] end
@@ -204,6 +219,11 @@ function GPS.index(data, zoneGuidePath)
         table.insert(exits[edge[1]], edge)
     end
     addZoneGuideExits(zoneGuidePath, names, exits)
+    for _, override in ipairs(crossingOverrides) do
+        local outgoing = exits[override[1]] or {}
+        exits[override[1]] = outgoing
+        table.insert(outgoing, 1, override)
+    end
     local function nearby(a, b)
         return (a[3] - b[3])^2 + (a[4] - b[4])^2 + (a[5] - b[5])^2 < 150^2
     end

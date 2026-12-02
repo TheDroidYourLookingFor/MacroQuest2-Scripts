@@ -134,8 +134,11 @@ return {
     huntPositionSettleMs           = 650,
     huntBackstepMs                 = 350,
     huntPositionStickCmd           = '/stick {distance} moveback',
+    huntChaseRunners               = true,                -- follow fleeing mobs with /stick instead of standing still
     huntCloseWhenTooFar            = true,                -- actively move toward the mob when beyond melee range
     huntCloseStickCmd              = '/stick {distance}', -- close-in command (moves toward target, no moveback)
+    huntTooCloseStepBack           = true,                -- step back when "You are too close" message fires
+    disconnectHandlerEnabled       = true,                -- attempt AutoLogin reconnect on disconnect
     huntStandRetries               = 3,                   -- how many times to re-issue /stand if still kneeling
     huntCastDamageSpells           = true,
     huntDamageSpells               = {},                  -- unlimited damage rotation: SPELL, clicky ITEM, AA, or combat ability
@@ -153,6 +156,7 @@ return {
     ratQuestTrialStartKey          = '',
     ratQuestSiegeSelected          = {},
     ratQuestCrawlSelected          = {},
+    ratQuestOvernightHistory       = {},
     ratQuestCrawlStartTitle        = '',
     ratQuestSiegeStartKey           = '',
     ratQuestWaystonesEnabled        = false,
@@ -174,6 +178,8 @@ return {
     ratQuestOvernightRunSieges      = true,
     ratQuestOvernightRunTrials      = true,
     ratQuestOvernightRunCrawls      = true,
+    ratQuestStuckRecoveryMinutes   = 2,
+    ratQuestCrawlRecoveryAttempts  = 3,
     huntUnattendedGuard            = false,
     huntUnattendedNoKillMinutes    = 15,
     huntEmergencyFeign             = true,

@@ -59,7 +59,7 @@ function isDroidBotFeigning()
 end
 
 APP_NAME = 'Droid Bot'
-APP_VERSION = '0.6.40'
+APP_VERSION = '0.6.53'
 APP_TITLE = APP_NAME .. ' v' .. APP_VERSION
 APP_ECHO_PREFIX = '[' .. APP_NAME .. ']'
 
@@ -128,6 +128,9 @@ local state  = {
     lastHuntPositionPulse  = 0,
     lastEmergencyHealScan  = 0,
     lastCorpseCleanupCheck = 0,
+    lastDisconnectCheck    = 0,
+    disconnectRecoveries   = 0,
+    tooCloseBackstepUntil  = 0,
     corpseCleanupStatus    = 'Idle',
     droidAssistStatus      = 'Idle',
     droidAssistLastPulse   = 0,
@@ -677,6 +680,7 @@ local function saveConfig()
     local savedConfig = {}
     for k, v in pairs(config) do savedConfig[k] = v end
     savedConfig.huntEnabled = false
+    if state.crawlCheckpointReady then savedConfig.ratQuestCrawlCheckpoint = crawlRotationCheckpoint() end
     -- Vendor Sell and Assist are also session-only: only the user explicitly
     -- enabling them in this run should start automation.
     savedConfig.bagVendorEnabled = false
@@ -1052,6 +1056,7 @@ function applyLoadedConfig(loaded, isStartup)
     config.huntPositionSettleMs = tonumber(config.huntPositionSettleMs or 650) or 650
     config.huntBackstepMs = tonumber(config.huntBackstepMs or 350) or 350
     config.huntPositionStickCmd = config.huntPositionStickCmd or '/stick {distance} moveback'
+    if config.huntChaseRunners == nil then config.huntChaseRunners = true end
     if config.huntCloseWhenTooFar == nil then config.huntCloseWhenTooFar = true end
     config.huntCloseStickCmd = config.huntCloseStickCmd or '/stick {distance}'
     config.huntStandRetries = tonumber(config.huntStandRetries or 3) or 3
@@ -1060,6 +1065,10 @@ function applyLoadedConfig(loaded, isStartup)
     config.huntMinManaPct = config.huntMinManaPct or 10
     config.huntNukeStopMobHpPct = config.huntNukeStopMobHpPct or 8
     if config.huntPauseNewTargetsOnLowHP == nil then config.huntPauseNewTargetsOnLowHP = true end
+    config.ratQuestCrawlRecoveryAttempts = math.max(1, math.min(10,
+        math.floor(tonumber(config.ratQuestCrawlRecoveryAttempts) or 3)))
+    config.ratQuestStuckRecoveryMinutes = math.max(1, math.min(60,
+        math.floor(tonumber(config.ratQuestStuckRecoveryMinutes) or 2)))
     config.huntUnattendedNoKillMinutes = math.max(1, math.min(120,
         math.floor(tonumber(config.huntUnattendedNoKillMinutes) or 15)))
     config.huntEmergencyFeignHpPct = math.max(1, math.min(75, math.floor(tonumber(config.huntEmergencyFeignHpPct) or 25)))
@@ -1374,11 +1383,23 @@ function listConfigPresets()
 end
 
 local function writePresetIndex(names)
-    local file = io.open(droidBotPresetIndexPath(), 'w')
+    local path = droidBotPresetIndexPath()
+    local temporary = path .. '.tmp'
+    local file = io.open(temporary, 'w')
     if not file then return false end
     local wrote = file:write('return ' .. serialize(names) .. '\n')
     local closed = file:close()
-    return wrote ~= nil and closed ~= nil
+    if not wrote or not closed then
+        os.remove(temporary)
+        return false
+    end
+    os.remove(path)
+    local ok = os.rename(temporary, path)
+    if not ok then
+        os.remove(temporary)
+        return false
+    end
+    return true
 end
 
 function saveConfigPreset(name)
@@ -4083,6 +4104,9 @@ local function temporarilyIgnoreMob(id, reason, retrySeconds)
     state.lastAlert.hunt_find = nil
     bumpMetric('ignoredTargets')
     if reason and reason ~= '' then
+        if state.mythicHunt and state.mythicHunt.kind == 'crawl' then
+            recordCrawlRecovery('Pull skipped for ' .. seconds .. 's: ' .. reason)
+        end
         mq.cmdf('/echo \ay[Droid Bot]\ax Hunting: temporarily ignoring target: %s', reason)
     end
 end
@@ -4385,6 +4409,10 @@ function advanceHuntRouteProbe(probe, budget)
             end
         end
         probe.index = probe.index + 1
+        if probe.namedStatus and mob.crawlNamedKey then
+            probe.namedStatus[mob.crawlNamedKey] = reachable and (reason == 'unverified' and 'Alive · path unverified' or 'Reachable')
+                or 'Alive · path blocked'
+        end
         if reachable and probe.staging and not mob.travelDistance then
             probe.counts.unverified = (probe.counts.unverified or 0) + 1
         elseif reachable and reason == 'unverified' then
@@ -4411,7 +4439,7 @@ function finishHuntRouteProbe(probe)
     end
     state.huntRouteProbe = nil
     local selected = probe.best or probe.fallback
-    if probe.fallback and probe.fallback.mythicObjective and selected and not selected.mythicObjective then
+    if not probe.namedStatus and probe.fallback and probe.fallback.mythicObjective and selected and not selected.mythicObjective then
         selected = probe.fallback
     end
     if selected then
@@ -4530,6 +4558,13 @@ local function findClosestMob(forcePathCheck, staging)
     local originZ = (not epicFarmActive and config.huntUseCamp) and tonumber(config.huntCampZ) or tonumber(mq.TLO.Me.Z())
     counts.vertical = 0
     local candidates = {}
+    local crawl = state.mythicHunt
+    local namedStatus
+    if crawl and crawl.kind == 'crawl' and crawl.progress then
+        namedStatus = {}
+        for key in pairs(crawl.progress.needed or {}) do namedStatus[key] = 'Not seen in range' end
+        crawl.namedCandidates = namedStatus
+    end
     local travelLimit = useNav and (stagingLimit or (tonumber(config.huntPullTravelLimit) or 350)) or 0
     if epicFarmActive and travelLimit > 0 then travelLimit = math.max(travelLimit, 8000) end
     local function collect(spawn)
@@ -4537,6 +4572,10 @@ local function findClosestMob(forcePathCheck, staging)
             local distance = tonumber(spawn.Distance3D() or spawn.Distance())
             if distance and distance <= radius then
                 counts.scanned = counts.scanned + 1
+                local named = namedStatus and mythicMobKey(spawn.CleanName())
+                if named and namedStatus[named] then
+                    namedStatus[named] = mobIsTemporarilyIgnored(spawn.ID()) and 'Temporarily skipped' or 'Alive · filtered'
+                end
                 if travelLimit > 0 and distance > travelLimit then
                     counts.travel = counts.travel + 1
                     return false
@@ -4555,6 +4594,10 @@ local function findClosestMob(forcePathCheck, staging)
                 end
                 local info, reason = getMobInfoFromSpawn(spawn, context, distance, z)
                 if info then
+                    if named and namedStatus[named] then
+                        namedStatus[named] = useNav and 'Alive · checking path' or 'Alive · eligible'
+                        info.crawlNamedKey = named
+                    end
                     candidates[#candidates + 1] = info
                 else
                     reason = reason or 'other'
@@ -4594,7 +4637,7 @@ local function findClosestMob(forcePathCheck, staging)
     local failures = {}
     state.huntRouteFailureZone, state.huntRouteFailures = zone, failures
     probe = {candidates = candidates, index = 1, counts = counts, force = forcePathCheck, staging = staging, travelLimit = travelLimit, navError = navError,
-        visibleOnly = visibleOnly, previous = previous, failures = failures, zone = zone,
+        visibleOnly = visibleOnly, previous = previous, failures = failures, zone = zone, namedStatus = namedStatus,
         x = px, y = py, z = pz, now = now, startedAt = now, settingsAt = state.lastDirtyTime}
     state.huntRouteProbe = probe
     return finishHuntRouteProbe(probe)
@@ -5280,9 +5323,35 @@ ensureHuntMeleeOnTarget = function(targetId)
 
     local engaged = mq.TLO.Me.Combat() == true
     if target.runner then
-        releaseHuntStick()
-        maintainHuntMQ2Melee(nil)
-        if not huntMeleeTargetReady(target, targetId) then return end
+        if config.huntChaseRunners and config.huntPositionEnabled
+            and safeCall(function() return mq.TLO.Plugin('MQ2MoveUtils').IsLoaded() end, false) == true then
+            -- Chase the fleeing mob with /stick so the character stays glued to
+            -- it instead of standing still while MQ2Nav plans a path. Camp-pull
+            -- fights stay put — we do not want to chase a runner out of camp.
+            if state.huntCampFightId == targetId then
+                releaseHuntStick()
+                maintainHuntMQ2Melee(nil)
+                if not huntMeleeTargetReady(target, targetId) then return end
+            else
+                maintainHuntMQ2Melee(nil)
+                local distance = huntMeleeNavDistance(target, config.huntDesiredDistance)
+                if state.huntStickTargetId ~= targetId
+                    or safeCall(function() return mq.TLO.Stick.Active() end, false) ~= true then
+                    releaseHuntStick()
+                    mq.cmdf('/stick %.2f id %d', distance, targetId)
+                    state.huntStickTargetId = targetId
+                    state.lastHuntStickAttemptId = targetId
+                    state.lastHuntStickAttemptAt = mq.gettime()
+                end
+                if huntMeleeNeedsFacing() then mq.cmd('/face fast') end
+                if not huntMeleeTargetReady(target, targetId) then return end
+            end
+        else
+            -- Original behaviour: release stick and hold position.
+            releaseHuntStick()
+            maintainHuntMQ2Melee(nil)
+            if not huntMeleeTargetReady(target, targetId) then return end
+        end
     elseif engaged and (maintainHuntMQ2Melee(target) or maintainHuntStick(target)) then
         -- /stick does not always keep us facing the mob.
         if huntMeleeNeedsFacing() then mq.cmd('/face fast') end
@@ -5381,13 +5450,13 @@ function droidBotCombatLog(text)
         local path = droidBotSessionLogPath():gsub('_session%.log$', '_combat.log')
         local handle = io.open(path, 'a')
         if not handle then return end
-        if (handle:seek('end') or 0) > 500000 then
-            handle:close()
-            handle = io.open(path, 'w')
-            if not handle then return end
-        end
         handle:write(os.date('%Y-%m-%d %H:%M:%S'), ' v', tostring(APP_VERSION), ' ', text, '\n')
+        local size = handle:seek('end')
         handle:close()
+        if size and size > 500000 then
+            os.remove(path .. '.old')
+            os.rename(path, path .. '.old')
+        end
     end)
 end
 
@@ -5608,7 +5677,8 @@ function huntTargetNavigationAllowed(targetId, stopForRunner)
     if state.huntDefenderId ~= targetId and config.huntSkipPets and huntSpawnHasMaster(mq.TLO.Target) then
         return false, 'Navigation cancelled: target has a master.'
     end
-    if stopForRunner and huntTargetIsRunning(targetId, huntNpcHealth(mq.TLO.Target) or 0) then
+    if stopForRunner and not config.huntChaseRunners
+        and huntTargetIsRunning(targetId, huntNpcHealth(mq.TLO.Target) or 0) then
         return false, 'Navigation cancelled: target is fleeing.'
     end
     return huntNavigationCanContinue()
@@ -8252,6 +8322,9 @@ function recordConfirmedHuntKill(targetId)
         if selectedId == targetId then mq.cmd('/target clear') end
     end
 
+    if state.mythicHunt and state.mythicHunt.kind == 'crawl' and state.crawlStuckAttempts
+        and state.crawlStuckAttempts.zone == state.mythicHunt.zoneKey
+        and state.crawlStuckAttempts.title == state.mythicHunt.title then state.crawlStuckAttempts = nil end
     state.huntLastKillTime = mq.gettime()
     local x, y, z = getMePosition()
     state.huntLastKillPosition = {x = x, y = y, z = z, zone = state.activeZoneKey}
@@ -8747,7 +8820,7 @@ local function checkHunting()
 
     state.huntLastTargetId = target.id
     state.huntLastTargetName = target.name
-    local action = target.runner and 'Holding position against' or 'Fighting'
+    local action = target.runner and (config.huntChaseRunners and 'Chasing' or 'Holding position against') or 'Fighting'
     state.huntStatus = string.format('%s %s (%d%%)', action, target.name or 'target', target.displayHp or target.hp or 0)
 end
 
@@ -10061,6 +10134,8 @@ function drawHuntingTab(spells, busy, section)
         config.huntPositionSettleMs = track(ImGui.SliderInt('Stick settle time (ms)', config.huntPositionSettleMs, 100, 2500), config.huntPositionSettleMs)
         config.huntBackstepMs = track(ImGui.SliderInt('Backstep time (ms)', config.huntBackstepMs, 50, 1500), config.huntBackstepMs)
         config.huntPositionStickCmd = track(settingsInputText('Position stick command', 'hunt_position_stick_cmd', config.huntPositionStickCmd, 96), config.huntPositionStickCmd)
+        config.huntChaseRunners = track(ImGui.Checkbox('Chase fleeing mobs with /stick##huntchaserunners', config.huntChaseRunners), config.huntChaseRunners)
+        wrappedTextColored(0.65, 0.65, 0.65, 1.0, 'Follows low-HP mobs that run instead of standing still. Camp-pull fights still hold position.')
         config.huntCloseWhenTooFar = track(ImGui.Checkbox('Move toward target when out of melee range##huntclose', config.huntCloseWhenTooFar), config.huntCloseWhenTooFar)
         wrappedTextColored(0.65, 0.65, 0.65, 1.0, 'Fixes standing just out of swing range. Uses the target\'s reported melee reach when available.')
         config.huntCloseStickCmd = track(settingsInputText('Close-in stick command', 'hunt_close_stick_cmd', config.huntCloseStickCmd, 96), config.huntCloseStickCmd)
@@ -10121,6 +10196,14 @@ function drawHuntingTab(spells, busy, section)
         config.huntCombatTimeoutSec = track(ImGui.SliderInt('Max time on one mob (sec)', config.huntCombatTimeoutSec, 0, 300), config.huntCombatTimeoutSec)
         config.huntRetargetCooldownSec = track(ImGui.SliderInt('Bad target ignore time (sec)', config.huntRetargetCooldownSec, 5, 300), config.huntRetargetCooldownSec)
         config.huntSkipPets = track(ImGui.Checkbox('Skip NPC pets/owned NPCs##huntskippets', config.huntSkipPets), config.huntSkipPets)
+        ImGui.Separator()
+        config.disconnectHandlerEnabled = track(ImGui.Checkbox('Auto-reconnect on disconnect##disconnecthandler', config.disconnectHandlerEnabled), config.disconnectHandlerEnabled)
+        wrappedTextColored(0.65, 0.65, 0.65, 1.0, 'Uses AutoLogin to reconnect when the server kicks you or you go link-dead.')
+        if state.disconnectRecoveries > 0 then
+            wrappedTextColored(0.9, 0.7, 0.3, 1.0, string.format('Disconnect recoveries this session: %d', state.disconnectRecoveries))
+        end
+        config.huntTooCloseStepBack = track(ImGui.Checkbox('Step back on "too close" message##tooclose', config.huntTooCloseStepBack), config.huntTooCloseStepBack)
+        wrappedTextColored(0.65, 0.65, 0.65, 1.0, 'Briefly steps backward when the game says you are too close to use an ability.')
     end
 
     if section == 'safety' and collapsible('Camp / Leash', false) then
@@ -10348,7 +10431,11 @@ function healthWatchModeStatus()
         return 'RatQuest return: ' .. DROID_RATQUEST_RETURN.status
     end
     local active = healthWatchActiveModeName()
+    local crawl = state.mythicHunt
+    if crawl and crawl.kind == 'crawl' and crawl.pullHoldReason then return crawl.pullHoldReason end
+    if state.mythicRepeat then return state.mythicRepeat.status end
     if active == 'Hunt' then return tostring(state.huntStatus or 'Hunting') end
+    if state.mythicCrawlQueue then return state.mythicCrawlQueue.status end
     if active == 'Assist' then return tostring(state.droidAssistStatus or 'Assist') end
     return string.format('Idle. Selected: %s.', healthWatchModeName())
 end
@@ -10514,6 +10601,7 @@ function stopHealthWatchMode(message, suppressAutoSit)
     if state.huntOffMeshUnstick then stopHuntOffMeshUnstick() end
     state.huntOffMeshCandidate, state.huntOffMeshAttempts = nil, 0
     state.huntStandoffPoints = nil
+    state.huntStuckRecovery = nil
     state.mythicRepeat = nil
     state.epicFarmActive = nil
     state.huntManualSearchNotice = nil
@@ -11078,6 +11166,9 @@ function drawDroidBotHuntRun()
         return
     end
 
+    if state.crawlRecoveryHistory and ImGui.CollapsingHeader('Crawl recovery history') then
+        for i = #state.crawlRecoveryHistory, 1, -1 do wrappedText(state.crawlRecoveryHistory[i]) end
+    end
     if not running and DROID_RATQUEST_RETURN and DROID_RATQUEST_RETURN:retryAvailable(currentZoneKey()) then
         if ImGui.Button('Retry expedition return') then DROID_RATQUEST_RETURN:retry(currentZoneKey()) end
         sameLineIfRoom(110)
@@ -13056,6 +13147,7 @@ function drawMetricsTab()
         kvRow('Pet commands sent', m.petCommandsSent or 0)
         kvRow('Group loot runs', m.advLootRuns or 0)
         kvRow('Corpse cleanups', m.corpseCleanups or 0)
+        kvRow('Disconnect recoveries', state.disconnectRecoveries or 0)
         kvRow('Emu bot commands', m.emuBotCommands or 0)
         kvRow('Formation commands', m.emuFormationCommands or 0)
         kvRow('Dex movement relays', m.dexWarpRelays or 0)
@@ -15035,6 +15127,12 @@ function drawSettingsTab(pages)
         end},
         {label = 'Movement', draw = function()
             drawMovementModeCombo('Movement engine##settingsmovementengine')
+            if DROID_RATQUEST_RETURN then
+                config.ratQuestCrawlRecoveryAttempts = track(ImGui.SliderInt('Crawl recovery attempts without a kill',
+                    config.ratQuestCrawlRecoveryAttempts, 1, 10), config.ratQuestCrawlRecoveryAttempts)
+                config.ratQuestStuckRecoveryMinutes = track(ImGui.SliderInt('Bazaar and Back after stuck (minutes)',
+                    config.ratQuestStuckRecoveryMinutes, 1, 60), config.ratQuestStuckRecoveryMinutes)
+            end
             wrappedTextColored(0.65, 0.65, 0.65, 1.0,
                 'Global movement engine for hunting, assist catch-up, vendor travel, and follower relay. Rwarp is disabled.')
 
@@ -15158,6 +15256,26 @@ function drawMythicCrawlCard(crawl, hunting)
     ImGui.PopStyleColor()
     ImGui.PopStyleVar()
 
+    local active = state.mythicHunt
+    if activity == 'crawl' and active and active.title == crawl.title and active.namedCandidates
+        and ImGui.CollapsingHeader('Named objective availability') then
+        local keys = {}
+        for key in pairs(crawl.needed or {}) do keys[#keys + 1] = key end
+        local labels = {}
+        local directory = DROIDBOT_MYTHIC_CRAWLS_BY_TITLE[crawl.title:lower()]
+        for _, row in ipairs(directory and directory.named or {}) do labels[mythicMobKey(row.name)] = row.name end
+        for _, objective in ipairs(crawl.objectives) do
+            for entry in tostring(objective.names or ''):gmatch('[^,]+') do
+                local label = trim(entry)
+                labels[mythicMobKey(label)] = label
+            end
+        end
+        table.sort(keys)
+        for _, key in ipairs(keys) do
+            local status = active.namedCandidates[key] or 'Awaiting target scan'
+            wrappedTextColor(status == 'Reachable' and UI.good or UI.muted, (labels[key] or key) .. ' · ' .. status)
+        end
+    end
     local objectives = activity == 'crawl' and mythicCrawlSummary(crawl) or crawl.objectives
     for _, objective in ipairs(objectives) do
         local label, pct = mythicObjectiveDisplay(objective.status)
@@ -16049,8 +16167,8 @@ function mythicProfileInZone(profile)
     return false
 end
 
-function mythicSiegeTravelDestination(profile)
-    local network = loadEpicTravelNetwork(true)
+function mythicSiegeTravelDestination(profile, network)
+    network = network or loadEpicTravelNetwork(true)
     if not network then return nil, 'RatQuest GPS route data is unavailable.' end
     local goal = tostring(profile.zone or ''):lower()
     if goal == '' then return nil, 'This Siege profile has no destination zone.' end
@@ -16082,10 +16200,15 @@ function mythicSiegeTravelDestination(profile)
             if short == goal then return short, 0 end
             return short, hops[short]
         end,
-        route = function()
+        crossingApproach = network.planner.crossingApproach,
+        walkPath = function()
+            local start = tostring(safeCall(function() return mq.TLO.Zone.ShortName() end, '') or ''):lower()
+            return network.planner.path(network.exits, start, goal, {}, network.enabled)
+        end,
+        route = function(blocked)
             local start = tostring(safeCall(function() return mq.TLO.Zone.ShortName() end, '') or ''):lower()
             if start == goal then return nil end
-            local path = network.planner.path(network.exits, start, goal, {}, network.enabled)
+            local path = network.planner.path(network.exits, start, goal, blocked or {}, network.enabled)
             return path and path[1]
         end,
     }
@@ -16734,9 +16857,13 @@ function drawMythicRotationList(kind, entries, selected, startKey, detailsFor, l
             ImGui.Text(row.aa and tostring(row.aa) or '—')
             if lockoutFor then
                 ImGui.TableSetColumnIndex(3)
-                local ready = row.remaining ~= nil and row.remaining <= 0
+                local category, reason
+                if kind == 'Crawl' then category, reason = crawlSkipReason(state.mythicCrawlQueue, key, row.remaining) end
+                local ready = row.remaining ~= nil and row.remaining <= 0 and not category
                 local tint = ready and UI.good or UI.muted
-                ImGui.TextColored(tint[1], tint[2], tint[3], 1, formatMythicLockout(row.remaining))
+                local label = category == 'Replay' and formatMythicLockout(row.remaining) or category or formatMythicLockout(row.remaining)
+                ImGui.TextColored(tint[1], tint[2], tint[3], 1, label)
+                if reason and ImGui.IsItemHovered() then ImGui.SetTooltip(reason) end
             end
         end
         ImGui.EndTable()
@@ -17046,7 +17173,100 @@ function pulseMythicOvernightPipeline()
         or (waitNote or 'All selected stages complete or on lockout. Monitoring timers...')
 end
 
+function archiveCrawlRun(force)
+    if not state.configLoaded then return end
+    local stats = state.crawlRunSummary or {}
+    local active = state.mythicOvernight or state.mythicCrawlQueue or state.mythicRepeat
+        or (state.mythicHunt and state.mythicHunt.kind == 'crawl')
+        or (DROID_RATQUEST_RETURN and DROID_RATQUEST_RETURN.trip and DROID_RATQUEST_RETURN.trip.recoverStuck)
+    local row = state.crawlArchiveRow
+    if not active and not row then return end
+    local now = mq.gettime()
+    if active and row and not force and now < (state.nextCrawlArchiveAt or 0) then return end
+    state.nextCrawlArchiveAt = now + 30000
+    local history = config.ratQuestOvernightHistory
+    local gain = tonumber(metrics().aaPctGained) or 0
+    if not row then
+        row = {started = os.time()}
+        state.crawlArchiveRow = row
+        state.crawlArchiveBaseline = {cleared = stats.cleared or 0, recoveries = stats.recoveries or 0,
+            aaPct = gain, blocker = stats.blocker}
+        table.insert(history, 1, row)
+        while #history > 12 do table.remove(history) end
+    end
+    local baseline = state.crawlArchiveBaseline
+    row.updated = os.time()
+    row.cleared = math.max(0, (stats.cleared or 0) - baseline.cleared)
+    row.recoveries = math.max(0, (stats.recoveries or 0) - baseline.recoveries)
+    row.aaPct = math.max(0, gain - baseline.aaPct)
+    row.blocker = stats.blocker ~= baseline.blocker and (stats.blocker or '') or ''
+    if force or not active then
+        state.crawlArchiveRow, state.crawlArchiveBaseline = nil, nil
+    end
+    markConfigDirty()
+end
+
+function drawCrawlRunArchive()
+    local history = config.ratQuestOvernightHistory
+    if #history == 0 or not ImGui.CollapsingHeader('Overnight run history') then return end
+    local lines = {'DroidBot overnight run history'}
+    for _, row in ipairs(history) do
+        if type(row) == 'table' and tonumber(row.started) then
+            local item = string.format('%s · %d clears · %s · %d recoveries',
+                os.date('%Y-%m-%d %H:%M', row.started), tonumber(row.cleared) or 0,
+                formatAAGain(row.aaPct), tonumber(row.recoveries) or 0)
+            lines[#lines + 1] = item
+            wrappedText(item)
+            if type(row.blocker) == 'string' and row.blocker ~= '' then
+                lines[#lines + 1] = 'Last blocker: ' .. row.blocker
+                wrappedTextColor(UI.muted, lines[#lines])
+            end
+        end
+    end
+    if ImGui.Button('Copy run history') then ImGui.SetClipboardText(table.concat(lines, '\n')) end
+end
+
+function drawCrawlRunSummary()
+    local stats = state.crawlRunSummary or {}
+    local gain = tonumber(metrics().aaPctGained) or 0
+    local queue, cycle, hunt = state.mythicCrawlQueue, state.mythicRepeat, state.mythicHunt
+    local travel = DROID_RATQUEST_RETURN and DROID_RATQUEST_RETURN.trip
+    local lines = {
+        'DroidBot overnight summary (this session)',
+        'Crawls cleared: ' .. (stats.cleared or 0),
+        'AA earned: ' .. formatAAGain(gain),
+        'Crawl recovery attempts: ' .. (stats.recoveries or 0),
+        'Current status: ' .. (travel and DROID_RATQUEST_RETURN.status or cycle and cycle.status or hunt and hunt.pullHoldReason
+            or queue and queue.status or 'Idle'),
+        'Last blocker: ' .. (stats.blocker or 'None recorded'),
+    }
+    if ImGui.CollapsingHeader('Overnight run summary') then
+        for i = 2, #lines do wrappedText(lines[i]) end
+        if ImGui.Button('Copy overnight summary') then ImGui.SetClipboardText(table.concat(lines, '\n')) end
+    end
+end
+
+function noteCrawlRunResult(hunt)
+    if hunt.kind ~= 'crawl' then return end
+    local stats = state.crawlRunSummary or {}
+    state.crawlRunSummary = stats
+    stats.seen = stats.seen or {}
+    local key = hunt.zoneKey .. '|' .. hunt.title
+    if not stats.seen[key] then
+        stats.seen[key] = true
+        stats.cleared = (stats.cleared or 0) + 1
+    end
+end
+
+function noteCrawlBlocker(reason)
+    local stats = state.crawlRunSummary or {}
+    state.crawlRunSummary = stats
+    stats.blocker = reason
+end
+
 function drawMythicOvernightPanel(busy)
+    drawCrawlRunSummary()
+    drawCrawlRunArchive()
     local snap = getMythicLockoutSnapshot()
     local epicCount = #(config.ratQuestEpicQueue or {})
     ImGui.PushStyleColor(ImGuiCol.ChildBg, UI.cardBg[1], UI.cardBg[2], UI.cardBg[3], 1)
@@ -17217,6 +17437,77 @@ function mythicPullHoldReason()
     return hunt and hunt.pullHoldReason or nil
 end
 
+function recordCrawlRecovery(message)
+    if not message or message == '' or state.lastCrawlRecovery == message then return end
+    state.lastCrawlRecovery = message
+    local entries = state.crawlRecoveryHistory or {}
+    state.crawlRecoveryHistory = entries
+    entries[#entries + 1] = os.date('%H:%M:%S') .. '  ' .. message
+    if #entries > 16 then table.remove(entries, 1) end
+    if droidBotLog then droidBotLog('crawl', message) end
+end
+
+function crawlRotationCheckpoint()
+    local queue = state.mythicCrawlQueue
+    if not queue then return nil end
+    local hunt, cycle = state.mythicHunt, state.mythicRepeat
+    local cleared = (hunt and hunt.title == queue.current and hunt.confirmedComplete)
+        or (cycle and cycle.title == queue.current and cycle.phase == 'leave')
+    return {lastIndex = queue.lastIndex or 0, current = queue.current or queue.resumeTitle or '',
+        cleared = cleared == true or queue.resumeCleared == true, paused = queue.paused == true,
+        singleTitle = queue.singleTitle or '',
+        travelTitle = cycle and cycle.rotation and (cycle.phase == 'travel' or cycle.phase == 'echo' or cycle.phase == 'enter')
+            and cycle.title or queue.resumeTravelTitle or '',
+        phase = cycle and cycle.phase or ''}
+end
+
+function pulseCrawlCheckpoint()
+    if not state.activeZoneKey or mq.TLO.Me.Zoning() then return end
+    if not state.crawlCheckpointReady then
+        state.crawlCheckpointReady = true
+        local saved = config.ratQuestCrawlCheckpoint
+        if type(saved) == 'table' and not state.mythicCrawlQueue and not config.huntEnabled then
+            local single = DROIDBOT_MYTHIC_CRAWLS_BY_TITLE[tostring(saved.singleTitle or ''):lower()]
+            if single or next(config.ratQuestCrawlSelected or {}) then
+                local count = #DROIDBOT_MYTHIC_CRAWLS
+                local index = math.max(0, math.min(count, math.floor(tonumber(saved.lastIndex) or 0)))
+                local zone = currentZoneKey()
+                local retryTitle = DROIDBOT_MYTHIC_CRAWLS_BY_TITLE[tostring(saved.current or ''):lower()]
+                if retryTitle and zone and zone:match(':0$') and mythicCrawlReplaySeconds(retryTitle.title, true) == 0 then
+                    for i, entry in ipairs(DROIDBOT_MYTHIC_CRAWLS) do
+                        if entry == retryTitle then index = i - 1; break end
+                    end
+                end
+                state.mythicCrawlQueue = {lastIndex = index, singleTitle = single and single.title,
+                    resumeTitle = retryTitle and retryTitle.title,
+                    resumeTravelTitle = type(saved.travelTitle) == 'string' and saved.travelTitle ~= '' and saved.travelTitle or nil,
+                    resumeCleared = saved.cleared == true,
+                    paused = saved.paused == true, status = 'Restored Crawl rotation. Checking expedition and replay timers.'}
+                recordCrawlRecovery(state.mythicCrawlQueue.status)
+            end
+        end
+    end
+    local saved = crawlRotationCheckpoint()
+    local signature = saved and table.concat({saved.lastIndex, saved.current, tostring(saved.paused), tostring(saved.cleared), saved.singleTitle, saved.travelTitle, saved.phase}, '|') or ''
+    if state.crawlCheckpointSignature ~= signature then
+        state.crawlCheckpointSignature = signature
+        config.ratQuestCrawlCheckpoint = saved
+        markConfigDirty()
+    end
+end
+
+function pulseCrawlRecoveryHistory()
+    local queue, cycle, hunt = state.mythicCrawlQueue, state.mythicRepeat, state.mythicHunt
+    local trip = DROID_RATQUEST_RETURN and DROID_RATQUEST_RETURN.trip
+    local message = trip and (cycle or queue or trip.recoverStuck) and DROID_RATQUEST_RETURN.status
+        or cycle and cycle.status
+        or hunt and hunt.kind == 'crawl' and hunt.pullHoldReason
+        or queue and queue.status
+    if message then
+        recordCrawlRecovery((message:gsub('%d+:%d%d', 'timer'):gsub('%d+m %d+%s*s', 'timer')))
+    end
+end
+
 function noteMythicCrawlInterruption(title, reason)
     local queue = state.mythicCrawlQueue
     if queue and not queue.paused and title and queue.current == title then
@@ -17227,9 +17518,30 @@ end
 function deferMythicCrawl(queue, title, reason)
     queue.retryAfter = queue.retryAfter or {}
     queue.retryAfter[title] = mq.gettime() + 60000
+    queue.retryReasons = queue.retryReasons or {}
+    queue.retryReasons[title] = tostring(reason or 'The crawl could not start.')
+    if queue.resumeTravelTitle == title then queue.resumeTravelTitle = nil end
+    noteCrawlBlocker(queue.retryReasons[title])
     queue.current, queue.interrupted = nil, nil
     queue.status = 'Deferred ' .. title .. ' for 60 seconds. ' .. tostring(reason)
     echoStatus('warn', '%s', queue.status)
+end
+
+function crawlSkipReason(queue, title, remaining)
+    local now = mq.gettime()
+    local retryAt = queue and queue.retryAfter and queue.retryAfter[title]
+    local reason = queue and queue.retryReasons and queue.retryReasons[title]
+    if retryAt and retryAt > now then
+        local lower = tostring(reason or ''):lower()
+        local label = (lower:find('unlearned', 1, true) or lower:find('not learned', 1, true)
+            or lower:find('locked', 1, true) or lower:find('disabled expansion', 1, true)) and 'Access' or
+            (lower:find('route', 1, true) or lower:find('mq2nav', 1, true) or lower:find('mapped', 1, true)) and 'Route' or 'Deferred'
+        local retry = math.max(tonumber(remaining) or 0, math.ceil((retryAt - now) / 1000))
+        return label, (reason or 'Temporarily deferred.') .. ' Next eligible check in ' .. formatMythicLockout(retry) .. '.'
+    end
+    if remaining == nil then return 'Checking', 'Waiting for the server replay timer to become readable.' end
+    if remaining > 0 then return 'Replay', 'Replay lockout. Next eligible in ' .. formatMythicLockout(remaining) .. '.' end
+    return nil, reason and ('Ready to retry. Last issue: ' .. reason) or nil
 end
 
 function findNextMythicCrawl(queue, excludeTitle)
@@ -17283,7 +17595,26 @@ function pulseMythicCrawlQueue()
     queue.nextCheck = now + 2000
     local zone = currentZoneKey()
     if not zone then return end
-    if not zone:match(':0$') then
+    local resumeTitle = queue.resumeTitle
+    if resumeTitle and hasRatQuestCrawlExpedition(resumeTitle) and queue.resumeCleared then
+        local base = zone:match('^(%d+):')
+        if not base then return end
+        queue.current, queue.resumeTitle, queue.resumeCleared = resumeTitle, nil, nil
+        state.mythicRepeat = {title = resumeTitle, origin = zone, base = base .. ':0', rotation = true,
+            phase = 'leave', nextExitAt = now, status = 'Resuming exit from the cleared expedition.'}
+        return
+    end
+    if not resumeTitle or not hasRatQuestCrawlExpedition(resumeTitle) then
+        queue.resumeTitle, queue.resumeCleared = nil, nil
+    end
+    local assigned, assignedIndex
+    for i, candidate in ipairs(DROIDBOT_MYTHIC_CRAWLS) do
+        if mythicProfileInZone(candidate) and hasRatQuestCrawlExpedition(candidate.title) then
+            assigned, assignedIndex = candidate, i
+            break
+        end
+    end
+    if not zone:match(':0$') or (assigned and inRatQuestCrawlExpedition(assigned.title)) then
         if readMythicCrawl then
             local activeCrawl = readMythicCrawl(nil, 'crawl')
             local crawlEntry = activeCrawl and DROIDBOT_MYTHIC_CRAWLS_BY_TITLE
@@ -17302,6 +17633,7 @@ function pulseMythicCrawlQueue()
                     if cand.title == crawlEntry.title then queue.lastIndex = idx; break end
                 end
                 if state.activeZoneKey and state.activeZoneKey ~= zone then return end
+                queue.resumeTitle, queue.resumeCleared = nil, nil
                 if activeCrawl.complete then
                     state.mythicHunt = {
                         title = crawlEntry.title, kind = 'crawl', zoneKey = zone,
@@ -17336,6 +17668,10 @@ function pulseMythicCrawlQueue()
                 return
             end
         end
+        if queue.resumeTitle or assigned or ratQuestActiveExpedition() then
+            queue.status = 'Restoring active Crawl. Waiting for its objectives to load.'
+            return
+        end
         if not config.huntEnabled and pulseMythicIdleBazaarWait then
             local _, waitNote = pulseMythicIdleBazaarWait()
             queue.status = waitNote or 'Leaving instance to wait safely in the Bazaar.'
@@ -17344,12 +17680,63 @@ function pulseMythicCrawlQueue()
         queue.status = 'Waiting outside the current instance before starting the next Crawl.'
         return
     end
+    local activeExpedition = ratQuestActiveExpedition()
+    if activeExpedition and not assigned then
+        local activeKey = ratQuestCrawlExpeditionKey(activeExpedition)
+        local entry
+        for _, candidate in ipairs(DROIDBOT_MYTHIC_CRAWLS) do
+            if ratQuestCrawlExpeditionKey(candidate.title) == activeKey
+                and hasRatQuestCrawlExpedition(candidate.title) then entry = candidate; break end
+        end
+        if entry and not config.huntEnabled and now >= (queue.nextAssignedReturnAt or 0)
+            and not navigationActive() and not navigationPaused() and not state.pendingNavRoute
+            and not isDroidBotFeigning() and not isCasting() and not healIsPending()
+            and not mq.TLO.Me.Combat() and not next(huntAggroIds()) then
+            queue.nextAssignedReturnAt = now + 60000
+            if DROID_RATQUEST_RETURN:beginAssignedCrawl(entry.title, function()
+                return hasRatQuestCrawlExpedition(entry.title)
+            end, function(arrivalZone)
+                return mythicProfileInZone(entry) and hasRatQuestCrawlExpedition(entry.title)
+                    and (not arrivalZone:match(':0$') or inRatQuestCrawlExpedition(entry.title))
+            end) then
+                queue.status = DROID_RATQUEST_RETURN.status
+                recordCrawlRecovery(queue.status)
+                return
+            end
+        end
+        queue.status = 'Waiting to resume the active expedition: ' .. activeExpedition .. '.'
+        noteCrawlBlocker(queue.status)
+        return
+    end
     if config.huntEnabled then return end
     if isDroidBotFeigning() or safeCall(function() return mq.TLO.Me.Dead() end, false) == true
         or isCasting() or healIsPending()
         or navigationActive() or navigationPaused() or state.pendingNavRoute then return end
     if mq.TLO.Me.Combat() then mq.cmd('/attack off') end
-    local entry, index, soonest, seconds = findNextMythicCrawl(queue)
+    local entry, index, soonest, seconds
+    local resume = queue.resumeTravelTitle
+    if resume then
+        local candidate = DROIDBOT_MYTHIC_CRAWLS_BY_TITLE[resume:lower()]
+        local selected = candidate and (queue.singleTitle == candidate.title or
+            (not queue.singleTitle and config.ratQuestCrawlSelected[candidate.title]))
+        if selected then
+            local remaining = mythicCrawlReplaySeconds(candidate.title, true)
+            if remaining == nil then
+                queue.status = 'Restoring travel to ' .. candidate.title .. '. Waiting for readable replay timers.'
+                return
+            end
+            if remaining == 0 or (mythicProfileInZone(candidate) and hasRatQuestCrawlExpedition(candidate.title)) then
+                for i, item in ipairs(DROIDBOT_MYTHIC_CRAWLS) do
+                    if item == candidate then entry, index = item, i; break end
+                end
+            else
+                noteCrawlBlocker(candidate.title .. ' is on replay lockout after restart.')
+            end
+        end
+        queue.resumeTravelTitle = nil
+    end
+    if assigned then entry, index = assigned, assignedIndex end
+    if not entry then entry, index, soonest, seconds = findNextMythicCrawl(queue) end
     if not entry then
         local baseMsg = soonest and string.format('%s unlocks in %d:%02d.', soonest.title, math.floor(seconds / 60), seconds % 60)
             or 'Waiting for a selected Crawl with a readable replay timer.'
@@ -17381,6 +17768,19 @@ function pulseMythicCrawlQueue()
         cycle.base, cycle.phase, cycle.deadline = currentZoneKey(), 'echo', mq.gettime() + 150000
         cycle.status = 'Finding Echo of the Past for ' .. entry.title .. '.'
     end
+    -- Commit the intent before a command can zone the character out.
+    state.crawlCheckpointReady = true
+    state.dirty = not saveConfig()
+    if state.dirty then
+        failed('Could not save the travel checkpoint.')
+        return
+    end
+    local remaining = mythicCrawlReplaySeconds(entry.title)
+    local alreadyAssignedHere = mythicProfileInZone(profile) and hasRatQuestCrawlExpedition(entry.title)
+    if not alreadyAssignedHere and remaining ~= 0 then
+        failed(remaining and ('Replay lockout: ' .. formatMythicLockout(remaining)) or 'Replay timer unreadable.')
+        return
+    end
     if mythicProfileInZone(profile) then arrived(); return end
 
     local destination, reason = mythicSiegeTravelDestination(profile)
@@ -17406,6 +17806,72 @@ function pulseMythicCrawlQueue()
     end
 end
 
+function buildCrawlPreflight()
+    local rows, ready = {}, 0
+    local network = loadEpicTravelNetwork(true)
+    local current = tostring(safeCall(function() return mq.TLO.Zone.ShortName() end, '') or ''):lower()
+    local navIssue = navReadinessError()
+    for _, entry in ipairs(DROIDBOT_MYTHIC_CRAWLS) do
+        local title = entry.title
+        if config.ratQuestCrawlSelected[title] then
+            local remaining = mythicCrawlReplaySeconds(title, true)
+            local readyNow, note = false, ''
+            if remaining == nil then
+                note = 'Replay timer unreadable'
+            elseif remaining > 0 then
+                note = 'Replay lockout: ' .. formatMythicLockout(remaining)
+            elseif current == entry.zone then
+                readyNow, note = not navIssue, navIssue or 'In destination zone; mesh ready'
+            elseif not network then
+                note = 'GPS route data unavailable'
+            elseif not network.enabled(entry.zone) then
+                note = 'Destination expansion disabled in GPS'
+            else
+                local path = current ~= '' and network.planner.path(network.exits, current, entry.zone, {}, network.enabled)
+                local destination = mythicSiegeTravelDestination({name = title:gsub('^Mythic Crawl: ', ''), zone = entry.zone}, network)
+                local mapReady, mapNote
+                if destination and DROID_RATQUEST_RETURN.preflightWaypoint then
+                    mapReady, mapNote = DROID_RATQUEST_RETURN:preflightWaypoint(destination)
+                end
+                if path and #path == 1 then
+                    local leg = path[1]
+                    if navIssue then note = navIssue .. '. ' .. (mapNote or '')
+                    elseif leg.switch or leg.door then note = 'Mapped door; approach needs an in-game check. ' .. (mapNote or '')
+                    else
+                        local function hasPath(cmd)
+                            return safeCall(function() return mq.TLO.Navigation.PathExists(cmd)() end, nil)
+                        end
+                        local x, y, z = leg[3], leg[4], leg[5]
+                        if network.planner.crossingApproach then x, y, z = network.planner.crossingApproach(leg, hasPath) end
+                        local valid = hasPath(string.format('locxyz %.3f %.3f %.3f', x, y, z))
+                        readyNow = valid == true
+                        note = valid == true and 'Direct crossing path verified' or 'Direct crossing path unavailable or unverified. ' .. (mapNote or '')
+                    end
+                else
+                    readyNow = mapReady == true
+                    note = mapNote or (path and 'Mapped overland route; later zone meshes unverified' or 'No mapped overland route')
+                end
+            end
+            if readyNow then ready = ready + 1 end
+            rows[#rows + 1] = {title = title:gsub('^Mythic Crawl: ', ''), note = note, ready = readyNow}
+        end
+    end
+    return {rows = rows, ready = ready, checked = os.date('%H:%M:%S')}
+end
+
+function drawCrawlPreflight()
+    if ImGui.Button('Check selected crawls') then state.crawlPreflightRequested = true end
+    local result = state.crawlPreflight
+    if not result then return end
+    wrappedText(string.format('%d/%d ready at %s', result.ready, #result.rows, result.checked))
+    if ImGui.BeginChild('##crawl-preflight', 0, 120, true) then
+        for _, row in ipairs(result.rows) do
+            wrappedTextColor(row.ready and UI.good or UI.warn, row.title .. ' · ' .. row.note)
+        end
+    end
+    ImGui.EndChild()
+end
+
 function drawMythicCrawlQueue(busy)
     if not DROID_RATQUEST_RETURN or #DROIDBOT_MYTHIC_CRAWLS == 0 then
         wrappedTextColor(UI.muted, 'Crawl rotation is unavailable.')
@@ -17413,6 +17879,7 @@ function drawMythicCrawlQueue(busy)
     end
     ImGui.Separator()
     ImGui.Text('Start a Crawl')
+    if ImGui.CollapsingHeader('Rotation preflight') then drawCrawlPreflight() end
     config.ratQuestRepeatMythic = track(ImGui.Checkbox('Keep hunting and repeat crawls after lockout', config.ratQuestRepeatMythic),
         config.ratQuestRepeatMythic)
     local keys = {}
@@ -17459,7 +17926,16 @@ function drawMythicCrawlQueue(busy)
             drawMythicRotationList('Crawl', keys, selected, config.ratQuestCrawlStartTitle, detailsFor,
                 function(k) return snap.crawls[k] end)
         end
-        if ImGui.Button(queue.paused and 'Resume Crawl queue' or 'Pause Crawl queue') then queue.paused = not queue.paused end
+        if ImGui.Button(queue.paused and 'Resume Crawl queue' or 'Pause Crawl queue') then
+            queue.paused = not queue.paused
+            if not queue.paused then
+                state.crawlStuckAttempts = nil
+                if state.crawlRecoveryPaused then
+                    state.crawlRecoveryPaused, state.huntPullsPaused = nil, false
+                    resetHuntUnattendedGuard()
+                end
+            end
+        end
         ImGui.SameLine()
         if ImGui.Button('Stop Crawl queue') then
             local cycle = state.mythicRepeat
@@ -17525,10 +18001,49 @@ function drawMythicCrawlQueue(busy)
 end
 
 
+function ratQuestCrawlExpeditionKey(value)
+    local name = trim(tostring(value or '')):lower()
+    local tagged = name:match('^mythic%s+crawl%s*:') ~= nil
+    name = name:gsub('^mythic%s+crawl%s*:%s*', '')
+    for _ = 1, 2 do
+        local stripped = name:gsub('%s*%(%s*mythic%s+crawl%s*%)%s*$', '')
+            :gsub('%s*%(%s*mythic%s+crawl%s+expedition%s*%)%s*$', '')
+            :gsub('%s*%(%s*expedition%s*%)%s*$', '')
+        if stripped ~= name then tagged = true end
+        name = stripped
+    end
+    return (name:gsub('^the%s+', ''):gsub('[^%w]', '')), tagged
+end
+
+function ratQuestActiveExpedition()
+    local dz = mq.TLO.DynamicZone
+    local name = trim(tostring(safeCall(function() return dz.Name() end, '') or ''))
+    local lower = name:lower()
+    if name ~= '' and lower ~= 'null' and lower ~= 'nil' then return name end
+    local members = tonumber(safeCall(function() return dz.Members() end, nil))
+    if members and members > 0 then return 'unnamed expedition' end
+end
+
+function ratQuestExpeditionBlocksCrawl(title)
+    local active = ratQuestActiveExpedition()
+    if active and (not title or not hasRatQuestCrawlExpedition(title)) then return active end
+end
+
+function checkCrawlTravelExpedition()
+    local cycle = state.mythicRepeat
+    local returning = DROID_RATQUEST_RETURN
+    if not cycle or cycle.phase ~= 'travel' or not returning or not returning.trip then return end
+    if mq.TLO.Me.Zoning() then return end
+    local active = ratQuestExpeditionBlocksCrawl(cycle.title)
+    if active then
+        returning:cancel('Crawl travel stopped: still assigned to ' .. active .. '.')
+    end
+end
+
 function hasRatQuestCrawlExpedition(title)
-    local expedition = title:gsub('^Mythic Crawl: ', '') .. ' (Mythic Crawl)'
-    local name = safeCall(function() return mq.TLO.DynamicZone.Name() end, '')
-    return tostring(name):lower() == expedition:lower()
+    local wanted = ratQuestCrawlExpeditionKey(title)
+    local name, tagged = ratQuestCrawlExpeditionKey(safeCall(function() return mq.TLO.DynamicZone.Name() end, ''))
+    return tagged and wanted ~= '' and name == wanted
 end
 
 function inRatQuestCrawlExpedition(title)
@@ -17538,12 +18053,29 @@ function inRatQuestCrawlExpedition(title)
 end
 
 
+function holdClearedCrawlExitForCursor(owner, now)
+    if epicCursorId() <= 0 then return false end
+    for _, name in ipairs({'GiveWnd', 'TradeWnd', 'BigBankWnd', 'MerchantWnd', 'LootWnd',
+        'TradeskillWnd', 'QuantityWnd', 'ConfirmationDialogBox'}) do
+        if epicWindowOpen(name) then return true end
+    end
+    if (owner.cursorAttempts or 0) >= 3 then return false end
+    if now >= (owner.nextCursorAttempt or 0) then
+        owner.cursorAttempts = (owner.cursorAttempts or 0) + 1
+        owner.nextCursorAttempt = now + 750
+        mq.cmd('/autoinventory')
+    end
+    return true
+end
+
 function pulseRatQuestMythicRepeat()
     local cycle = state.mythicRepeat
     if not cycle then return end
-    if (not cycle.rotation and not config.ratQuestRepeatMythic) or config.huntEnabled then state.mythicRepeat = nil; return end
+    if cycle.phase ~= 'leave' and ((not cycle.rotation and not config.ratQuestRepeatMythic) or config.huntEnabled) then
+        state.mythicRepeat = nil; return
+    end
     local now = mq.gettime()
-    if cycle.phase ~= 'leave' and now >= cycle.deadline then
+    if cycle.deadline and now >= cycle.deadline then
         state.mythicRepeat = nil
         if cycle.rotation and state.mythicCrawlQueue then
             deferMythicCrawl(state.mythicCrawlQueue, cycle.title, 'Instance entry timed out. ' .. cycle.status)
@@ -17558,22 +18090,35 @@ function pulseRatQuestMythicRepeat()
     if not zone then return end
     if cycle.phase == 'travel' then return end
     if cycle.phase == 'leave' then
-        if zone == cycle.origin and (zone ~= cycle.base or inRatQuestCrawlExpedition(cycle.title)) then
+        if (zone == cycle.origin and zone ~= cycle.base) or hasRatQuestCrawlExpedition(cycle.title) then
             local confirm = mq.TLO.Window('ConfirmationDialogBox')
             if mq.TLO.Me.Combat() or next(huntAggroIds())
                 or (epicWindowOpen and epicWindowOpen('LootWnd'))
-                or (epicCursorId and epicCursorId() > 0) then return end
+                then
+                cycle.status = 'Waiting for combat and loot to clear before /dzq.'
+                return
+            end
             if safeCall(function() return confirm.Open() end, false) then
+                cycle.status = 'Exit confirmation visible. Waiting for expedition membership to clear.'
                 local prompt = tostring(safeCall(function() return confirm.Child('CD_TextOutput').Text() end, '') or ''):lower()
                 if now >= (cycle.nextConfirmAt or 0) and prompt:find('expedition', 1, true)
                     and (prompt:find('quit', 1, true) or prompt:find('leave', 1, true)) then
                     cycle.nextConfirmAt = now + 30000
+                    recordCrawlRecovery('Confirmed the expedition exit prompt.')
                     mq.cmd('/notify ConfirmationDialogBox CD_Yes_Button leftmouseup')
                 end
+            elseif holdClearedCrawlExitForCursor(cycle, now) then
+                cycle.status = 'Waiting for the cursor to clear before /dzq.'
             elseif now >= (cycle.nextExitAt or 0) then
                 cycle.nextExitAt = now + 30000
+                cycle.status = 'Sent /dzq. Checking expedition membership before advancing.'
                 mq.cmd('/dzq')
             end
+            return
+        end
+        recordCrawlRecovery('Expedition membership cleared; in zone ' .. zone .. '.')
+        if cycle.exitOnly or (not cycle.rotation and not config.ratQuestRepeatMythic) then
+            state.mythicRepeat = nil
             return
         end
         if zone ~= cycle.base and not (cycle.rotation and zone:match(':0$')) then
@@ -17593,6 +18138,13 @@ function pulseRatQuestMythicRepeat()
             end
             return
         end
+        cycle.phase, cycle.status = 'cooldown', 'Waiting outside the cleared expedition for its replay timer.'
+        cycle.nextReplayCheck = now + 4000
+    end
+    if cycle.phase == 'cooldown' then
+        if now < cycle.nextReplayCheck then return end
+        cycle.nextReplayCheck = now + 2000
+        if mythicCrawlReplaySeconds(cycle.title) ~= 0 then return end
         if mq.flushevents then mq.flushevents('DroidMythicOffer') end
         cycle.phase, cycle.status, cycle.deadline = 'echo', 'Looking for Echo of the Past.', now + 150000
     end
@@ -17607,7 +18159,10 @@ function pulseRatQuestMythicRepeat()
             cycle.nextTaskRead = now + 750
             local crawl, reason = readMythicCrawl(cycle.title, 'crawl')
             if crawl and #crawl.objectives > 0 and not crawl.incompleteRead and not crawl.unsupported and not crawl.complete then
-                if startMythicHunt(cycle.title, crawl, true) then return end
+                if startMythicHunt(cycle.title, crawl, true) then
+                    recordCrawlRecovery('Entry verified: inside ' .. cycle.title .. '; objectives loaded.')
+                    return
+                end
                 cycle.status = 'Crawl active. Waiting to start Hunt.'
             else
                 cycle.status = (crawl and crawl.unsupported and ('Unsupported objective: ' .. crawl.unsupported))
@@ -17616,9 +18171,41 @@ function pulseRatQuestMythicRepeat()
             return
         end
     end
+    if cycle.phase == 'echo' or cycle.phase == 'enter' then
+        local active = ratQuestExpeditionBlocksCrawl(cycle.title)
+        if active then
+            cycle.status = 'Waiting for active expedition to clear: ' .. active .. '.'
+            cycle.deadline = now + 150000
+            noteCrawlBlocker(cycle.status)
+            return
+        end
+    end
+    if (cycle.phase == 'echo' or cycle.phase == 'enter') and zone == cycle.base
+        and not hasRatQuestCrawlExpedition(cycle.title) then
+        local remaining = mythicCrawlReplaySeconds(cycle.title)
+        if remaining == nil then
+            cycle.status = 'Waiting for the crawl replay timer to become readable.'
+            return
+        elseif remaining > 0 then
+            local queue = state.mythicCrawlQueue
+            state.mythicRepeat = nil
+            if cycle.rotation and queue then
+                deferMythicCrawl(queue, cycle.title, 'Replay lockout: ' .. formatMythicLockout(remaining))
+            else
+                cycle.phase, cycle.status, cycle.deadline = 'cooldown', 'Waiting for the replay lockout.', nil
+                cycle.nextReplayCheck = now + 2000
+                state.mythicRepeat = cycle
+            end
+            return
+        end
+    end
     if cycle.phase == 'enter' then
         if zone == cycle.base then
             local dzOpen = hasRatQuestCrawlExpedition(cycle.title)
+            if dzOpen and not cycle.membershipSeen then
+                cycle.membershipSeen = true
+                recordCrawlRecovery('Entry verified: expedition membership appeared. Waiting for zoning.')
+            end
             local readyRetries = tonumber(cycle.readyRetries) or 0
             local shouldSayReady = (not cycle.readySent and (cycle.ready or dzOpen))
                 or (cycle.readySent and dzOpen and readyRetries < 4 and now - (cycle.requestAt or now) >= 8000)
@@ -17638,7 +18225,8 @@ function pulseRatQuestMythicRepeat()
                 end
                 cycle.ready, cycle.readySent, cycle.requestAt = nil, true, now
                 cycle.readyRetries = readyRetries + 1
-                cycle.status = 'Waiting for the new Mythic Crawl.'
+                cycle.status = string.format('/say ready sent (%d/4). Waiting to zone into the expedition.', cycle.readyRetries)
+                recordCrawlRecovery(cycle.status)
                 mq.cmd('/say ready')
             elseif not dzOpen and now - (cycle.requestAt or now) >= 15000 then
                 if mq.flushevents then mq.flushevents('DroidMythicOffer') end
@@ -17668,6 +18256,11 @@ function pulseRatQuestMythicRepeat()
     end
     if mq.TLO.Me.Combat() then mq.cmd('/attack off') end
     if tonumber(mq.TLO.Target.ID()) ~= id then mq.cmdf('/target id %d', id); return end
+    if hasRatQuestCrawlExpedition(cycle.title) then
+        cycle.echoId = id
+        cycle.phase, cycle.status, cycle.requestAt = 'enter', 'Expedition already assigned. Preparing to say ready.', now
+        return
+    end
     if cycle.offerReady then
         cycle.offerReady, cycle.echoId = nil, id
         cycle.phase, cycle.status, cycle.requestAt = 'enter', 'Waiting for Echo to confirm the Crawl.', now
@@ -17686,28 +18279,41 @@ function pulseRatQuestMythicRepeat()
     mq.cmd('/keypress HAIL')
 end
 
-function mythicCrawlReplaySeconds(title, onlyExactTitle)
+function mythicCrawlReplaySeconds(title)
+    local wanted = ratQuestCrawlExpeditionKey(title)
+    if wanted == '' then return nil end
     local dz = mq.TLO.DynamicZone
-    local expedition = title:sub(#'Mythic Crawl: ' + 1) .. ' (Mythic Crawl)'
-    local function normDz(s) return tostring(s or ''):lower():gsub('^the%s+', '') end
-    local current = normDz(safeCall(function() return dz.Name() end, ''))
-    local wanted = normDz(expedition)
     local count = tonumber(safeCall(function() return dz.MaxTimers() end, nil))
-    local replaySeconds
+    local now = mq.gettime()
+    state.crawlReplayObservedUntil = state.crawlReplayObservedUntil or {}
+    local seenUntil = state.crawlReplayObservedUntil[wanted]
+    local seconds = seenUntil and math.max(0, math.ceil((seenUntil - now) / 1000)) or 0
+    local unreadable = count == nil or count < 0
+    local observed = 0
     for index = 1, count or 0 do
-        local seconds = safeCall(function()
+        local row = safeCall(function()
             local timer = dz.Timer(index)
-            local name = normDz(timer.ExpeditionName())
-            if (name == wanted or (not onlyExactTitle and current:match('%(mythic crawl%)$') and name == current))
-                and tostring(timer.EventName() or ''):lower() == 'replay timer' then
-                return tonumber(timer.Timer.TotalSeconds())
-            end
+            return {timer.ExpeditionName(), timer.EventName(), timer.Timer.TotalSeconds()}
         end, nil)
-        if seconds then replaySeconds = math.max(replaySeconds or 0, seconds) end
+        if not row or type(row[1]) ~= 'string' or trim(row[1]) == '' then
+            unreadable = true
+        elseif ratQuestCrawlExpeditionKey(row[1]) == wanted then
+            local event = trim(tostring(row[2] or '')):lower()
+            if event:find('^replay%s+') or event == 'replay' then
+                local remaining = tonumber(row[3])
+                if remaining then observed = math.max(observed, remaining)
+                else unreadable = true end
+            elseif event == '' then unreadable = true end
+        end
     end
-    if replaySeconds ~= nil then return replaySeconds end
-    local seconds = tonumber(safeCall(function() return dz.Timer(expedition).Timer.TotalSeconds() end, nil))
-    return seconds or (count and 0)
+    if observed > 0 then
+        state.crawlReplayObservedUntil[wanted] = math.max(seenUntil or now, now + observed * 1000)
+        return math.max(seconds, observed)
+    end
+    if seconds > 0 then return seconds end
+    state.crawlReplayObservedUntil[wanted] = nil
+    if unreadable then return nil end
+    return 0
 end
 
 function refreshMythicHunt()
@@ -17722,6 +18328,18 @@ function refreshMythicHunt()
     end
 
     local now = mq.gettime()
+    if hunt.kind == 'crawl' and not hunt.finishReason and not hunt.serverCleared
+        and not hunt.entryWindowsClosed and hunt.progress and #hunt.progress.objectives > 0 then
+        hunt.closeEntryWindowsAt = hunt.closeEntryWindowsAt or (now + 1000)
+        if now >= hunt.closeEntryWindowsAt then
+            hunt.entryWindowsClosed = true
+            for _, name in ipairs({'DynamicZoneWnd', 'TaskWnd'}) do
+                if epicWindowOpen(name) then
+                    safeCall(function() mq.TLO.Window(name).DoClose() end)
+                end
+            end
+        end
+    end
     if hunt.serverCleared then
         hunt.finishReason = hunt.title .. ' complete.'
         hunt.confirmedComplete = true
@@ -17766,51 +18384,29 @@ function refreshMythicHunt()
         end
     end
     if hunt.finishReason then
+        if hunt.confirmedComplete then noteCrawlRunResult(hunt) end
         hunt.pullHoldReason = hunt.finishReason
         if not hunt.farmingLockout then hunt.repeatStatus = nil end
         local base, instance = tostring(hunt.zoneKey):match('^(%d+):(%d+)$')
         local rotation = state.mythicCrawlQueue and state.mythicCrawlQueue.current == hunt.title and state.mythicCrawlQueue
-        if hunt.kind == 'crawl' and hunt.confirmedComplete and DROID_RATQUEST_RETURN and (rotation or (config.ratQuestRepeatMythic and not hunt.suppressRepeat))
-            and base and (tonumber(instance) > 0 or inRatQuestCrawlExpedition(hunt.title)) then
-            local remaining = mythicCrawlReplaySeconds(hunt.title)
-            hunt.lockoutCheckStartedAt = hunt.lockoutCheckStartedAt or now
-            if remaining and remaining > 0 then hunt.sawReplayTimer = true end
-            local waiting = remaining == nil or remaining > 0
-                or (not hunt.sawReplayTimer and now - hunt.lockoutCheckStartedAt < 4000)
-            local advanceRotation = false
-            local soonestOther, soonestOtherSec
-            if rotation and not rotation.singleTitle and findNextMythicCrawl then
-                local nextUnlocked
-                nextUnlocked, _, soonestOther, soonestOtherSec = findNextMythicCrawl(rotation, hunt.title)
-                advanceRotation = nextUnlocked ~= nil
-            end
-            if rotation and rotation.paused then waiting = true
-            elseif advanceRotation then waiting = false end
-            if waiting ~= (hunt.farmingLockout == true) then state.huntRouteProbe = nil end
-            hunt.farmingLockout = waiting
-            if waiting then
-                hunt.pullHoldReason = nil
-                if soonestOther and soonestOtherSec and soonestOtherSec > 0
-                    and (not remaining or remaining <= 0 or soonestOtherSec < remaining) then
-                    hunt.repeatStatus = string.format('Crawl cleared. Hunting until %s unlocks in %dm %02ds.',
-                        soonestOther.title:gsub('^Mythic Crawl: ', ''), math.floor(soonestOtherSec / 60), soonestOtherSec % 60)
-                elseif remaining and remaining > 0 then
-                    hunt.repeatStatus = string.format('Crawl cleared. Hunting until replay unlocks in %dm %02ds.',
-                        math.floor(remaining / 60), remaining % 60)
-                else
-                    hunt.repeatStatus = 'Crawl cleared. Hunting while waiting for the replay timer.'
-                end
+        if hunt.kind == 'crawl' and hunt.confirmedComplete and DROID_RATQUEST_RETURN and base
+            and (tonumber(instance) > 0 or hasRatQuestCrawlExpedition(hunt.title)) then
+            hunt.farmingLockout = nil
+            hunt.repeatStatus = 'Crawl cleared. Leaving the expedition after combat and loot.'
+            hunt.pullHoldReason = hunt.repeatStatus
+            if next(huntAggroIds()) or isCasting() or healIsPending() or mq.TLO.Me.Combat()
+                or (epicWindowOpen and epicWindowOpen('LootWnd')) then return true end
+            if holdClearedCrawlExitForCursor(hunt, now) then
+                hunt.pullHoldReason = string.format('Cleared crawl: inventorying cursor (%d/3).', hunt.cursorAttempts or 0)
                 return true
             end
-            hunt.pullHoldReason = (rotation and rotation.singleTitle) and 'Crawl complete. Waiting for combat to clear before leaving.'
-                or advanceRotation and 'Crawl complete. Waiting for combat to clear before advancing the queue.'
-                or 'Replay ready. Waiting for combat to clear before leaving.'
-            if next(huntAggroIds()) or isCasting() or healIsPending() or mq.TLO.Me.Combat()
-                or (epicWindowOpen and epicWindowOpen('LootWnd')) or (epicCursorId and epicCursorId() > 0) then return true end
             stopHealthWatchMode(nil)
-            state.mythicRepeat = {title = hunt.title, origin = hunt.zoneKey, base = base .. ':0', rotation = rotation ~= nil and rotation ~= false,
-                phase = 'leave', deadline = now + 150000, nextExitAt = now + 30000, status = 'Leaving the cleared expedition.'}
-            mq.cmd('/dzq')
+            state.mythicRepeat = {
+                title = hunt.title, origin = hunt.zoneKey, base = base .. ':0',
+                rotation = rotation and true or false,
+                exitOnly = not rotation and (not config.ratQuestRepeatMythic or hunt.suppressRepeat),
+                cursorAttempts = hunt.cursorAttempts, phase = 'leave', nextExitAt = now, status = 'Leaving the cleared expedition.',
+            }
             return false
         end
         hunt.farmingLockout = nil
@@ -18300,6 +18896,59 @@ function pulseDroidBotIdleRecovery(now)
     local recoveringHunt = config.huntEnabled and not launch and not state.epicFarmActive
         and (not state.huntPullsPaused or state.huntNoKillPaused)
         and not (hunt and (hunt.confirmedComplete or hunt.serverCleared or hunt.finishReason or hunt.pullHoldReason))
+    local recovery = hunt and state.crawlStuckAttempts
+    if hunt and (not recovery or recovery.zone ~= hunt.zoneKey or recovery.title ~= hunt.title) then
+        recovery = {zone = hunt.zoneKey, title = hunt.title, attempts = 0}
+        state.crawlStuckAttempts = recovery
+    end
+    local returning = DROID_RATQUEST_RETURN
+    local zone = currentZoneKey()
+    local eligible = returning and recoveringHunt and zone and zone == state.activeZoneKey
+        and (not hunt or (hunt.zoneKey == zone and hunt.kind == 'crawl'))
+        and (zone:match(':0$') or (hunt and inRatQuestCrawlExpedition(hunt.title)))
+        and safeCall(function() return mq.TLO.Zone.ShortName() end, '') ~= 'bazaar'
+        and not returning.trip and not state.deathHold and not state.mythicRepeat and not state.mythicSiegeReturn
+        and not state.bagVendorBusy and not (pipe and pipe.paused)
+        and not (state.mythicCrawlQueue and state.mythicCrawlQueue.paused)
+        and not mq.TLO.Me.Zoning() and not isDroidBotFeigning() and not navigationPaused()
+    if eligible then
+        local x, y, z = tonumber(mq.TLO.Me.X()), tonumber(mq.TLO.Me.Y()), tonumber(mq.TLO.Me.Z())
+        if x and y and z then
+            local sample = state.huntStuckRecovery
+            if not sample or sample.zone ~= zone or sample.hunt ~= hunt or sample.kill ~= state.huntLastKillTime
+                or distance3d(x, y, z, sample.x, sample.y, sample.z) > 20 then
+                state.huntStuckRecovery = {x = x, y = y, z = z, zone = zone, hunt = hunt, kill = state.huntLastKillTime, since = now}
+            elseif now - sample.since >= config.ratQuestStuckRecoveryMinutes * 60000
+                and not mq.TLO.Me.Combat() and not next(huntAggroIds()) and not isCasting() and not healIsPending()
+                and not epicWindowOpen('LootWnd') and not holdClearedCrawlExitForCursor(sample, now) then
+                if recovery and recovery.attempts >= config.ratQuestCrawlRecoveryAttempts then
+                    local reason = string.format('Crawl paused after %d recoveries without a kill. Last failure: no movement or kills.',
+                        recovery.attempts)
+                    local rotation = state.mythicCrawlQueue
+                    if rotation then rotation.paused, rotation.status = true, reason end
+                    state.crawlRecoveryPaused = true
+                    pauseUnattendedHunt(reason)
+                    state.huntUnattendedHold = reason
+                    noteCrawlBlocker(reason)
+                    recordCrawlRecovery(reason)
+                    return
+                end
+                if not returning:begin(zone, hunt and hunt.title, nil, nil, true) then return end
+                if recovery then
+                    recovery.attempts = recovery.attempts + 1
+                    noteCrawlBlocker('No movement or kills in ' .. hunt.title .. '.')
+                    state.crawlRunSummary.recoveries = (state.crawlRunSummary.recoveries or 0) + 1
+                    recordCrawlRecovery(string.format('Recovery %d/%d: no movement or kills. Returning via Bazaar.',
+                        recovery.attempts, config.ratQuestCrawlRecoveryAttempts))
+                end
+                stopHealthWatchMode('Hunt stuck. Recovering through Bazaar and Back.', true)
+                if navigationActive() then mq.cmd('/nav stop') end
+                return
+            end
+        end
+    else
+        state.huntStuckRecovery = nil
+    end
     local owner = retryLaunch and launch or recoveringHunt and (hunt or 'hunt')
     if not owner or (pipe and pipe.paused) or state.deathHold
         or (state.mythicCrawlQueue and state.mythicCrawlQueue.paused)
@@ -18369,12 +19018,6 @@ function loadEpicTravelNetwork(allowPoP)
         local planner, data = plannerChunk(), dataChunk()
         if type(planner.hopsTo) ~= 'function' then return end
         local _, exits = planner.index(data, mq.luaDir .. '/../resources/ZoneGuide.yaml')
-        exits.trakanon = exits.trakanon or {}
-        exits.trakanon[#exits.trakanon + 1] = {'trakanon', 'sebilis', -1573.18, -4764.19, -474.248, switch = 'HOWLER'}
-        -- Clickable tower. Two share this name, so it is targeted by ID.
-        exits.westwastes = exits.westwastes or {}
-        exits.westwastes[#exits.westwastes + 1] = {'westwastes', 'necropolis', 465.6, -2861.3, -200.5,
-            switch = 'ELECTMONU200', switchId = 57, stand = {428.04, -2872.21, -195.84}}
         local aliases, aliasRank, groups = {}, {}, {}
         local function register(label, short, rank)
             local key = normalize(label)
@@ -18551,6 +19194,8 @@ function syncDroidBotRatQuestModules()
             if traveling and not state.epicFarmActive and DROID_RATQUEST_RETURN and DROID_RATQUEST_RETURN.trip then
                 DROID_RATQUEST_RETURN:cancel('Mythics disabled.')
             end
+            config.ratQuestCrawlCheckpoint = nil
+            markConfigDirty()
             if state.mythicHunt then stopHealthWatchMode('Mythics disabled.') end
             DROIDBOT_MYTHIC_CRAWLS, DROIDBOT_MYTHIC_CRAWLS_BY_TITLE = {}, {}
             DROIDBOT_MYTHIC_SIEGE_PROFILES, DROIDBOT_MYTHIC_TRIAL_PROFILES = {}, {}
@@ -18603,7 +19248,11 @@ function loadRatQuestReturn()
         expedition = expeditionOK and expedition,
         dirty = markConfigDirty,
         onBazaarAA = function() state.bagVendorLastAAUse = os.time() end,
-        message = function(level, text) echoStatus(level, '%s', text) end,
+        message = function(level, text)
+            if state.mythicCrawlQueue or state.mythicRepeat or (DROID_RATQUEST_RETURN and DROID_RATQUEST_RETURN.trip
+                and DROID_RATQUEST_RETURN.trip.recoverStuck) then recordCrawlRecovery(text) end
+            echoStatus(level, '%s', text)
+        end,
         navActive = navigationActive,
         navPaused = navigationPaused,
         canRetry = function()
@@ -18631,7 +19280,13 @@ function loadRatQuestReturn()
             resetZoneLocalState(zone, true)
             state.zoneReloadPending = false
             if mythicTitle then
-                startMythicHunt(mythicTitle, crawl, true)
+                if startMythicHunt(mythicTitle, crawl, true) and state.mythicCrawlQueue then
+                    state.mythicCrawlQueue.current = mythicTitle
+                    state.mythicCrawlQueue.resumeTitle, state.mythicCrawlQueue.resumeTravelTitle = nil, nil
+                    for i, entry in ipairs(DROIDBOT_MYTHIC_CRAWLS) do
+                        if entry.title == mythicTitle then state.mythicCrawlQueue.lastIndex = i; break end
+                    end
+                end
             else
                 config.botMode = 'Hunt'
                 startSelectedHealthWatchMode()
@@ -18740,6 +19395,64 @@ mq.event('DroidHealCannotAffectNpc', 'That spell can not affect this target NPC.
     if state.selfHealThroughActive then state.selfHealThroughRejected = true end
 end)
 
+-- ============================================================
+-- DISCONNECT HANDLER
+-- ============================================================
+-- When the game state drops out of INGAME (server kick, link-dead, crash to
+-- character select), use AutoLogin's ReRun to reconnect automatically.
+-- Checked once per second from the main loop.
+function checkDroidBotDisconnect()
+    if not config.disconnectHandlerEnabled then return false end
+    local now = mq.gettime()
+    if now - (state.lastDisconnectCheck or 0) < 1000 then return false end
+    state.lastDisconnectCheck = now
+    local gameState = safeCall(function() return mq.TLO.EverQuest.GameState() end, 'INGAME')
+    if gameState == 'INGAME' then return false end
+    -- Not in game — attempt recovery via AutoLogin
+    if droidBotLog then droidBotLog('warn', 'Disconnect detected (GameState=' .. tostring(gameState) .. '). Attempting AutoLogin recovery.', true) end
+    state.disconnectRecoveries = (state.disconnectRecoveries or 0) + 1
+    local hasAutoLogin = safeCall(function() return mq.TLO.AutoLogin ~= nil end, false)
+    if hasAutoLogin and not safeCall(function() return mq.TLO.AutoLogin.Active() end, false) then
+        safeCall(function() mq.TLO.AutoLogin.Profile.ReRun() end)
+    end
+    -- Wait up to 30 seconds for the game to come back
+    mq.delay(2000)
+    mq.delay(30000, function()
+        return safeCall(function() return mq.TLO.EverQuest.GameState() end, '') == 'INGAME'
+    end)
+    mq.delay(2000)
+    local recovered = safeCall(function() return mq.TLO.EverQuest.GameState() end, '') == 'INGAME'
+    if recovered then
+        if droidBotLog then droidBotLog('success', 'Reconnected after disconnect. Total recoveries: ' .. state.disconnectRecoveries, true) end
+        -- Allow config and zone state to re-initialize
+        state.configLoaded = false
+        state.zoneReloadPending = true
+    else
+        if droidBotLog then droidBotLog('error', 'AutoLogin recovery failed. GameState: ' .. tostring(safeCall(function() return mq.TLO.EverQuest.GameState() end, '?')), true) end
+        state.running = false
+    end
+    return true
+end
+
+-- ============================================================
+-- "TOO CLOSE" EVENT HANDLER
+-- ============================================================
+-- When the game says "You are too close to your target", briefly step back so
+-- the character can swing or cast again. Uses the existing backstep
+-- infrastructure (/keypress back) instead of re-issuing stick.
+mq.event('DroidTooClose', '#*#You are too close#*#', function()
+    if not config.huntTooCloseStepBack then return end
+    if not config.huntEnabled and not config.droidAssistEnabled then return end
+    if mq.TLO.Me.Zoning() or isDroidBotFeigning() then return end
+    local now = mq.gettime()
+    if now < (state.tooCloseBackstepUntil or 0) then return end
+    state.tooCloseBackstepUntil = now + 1500 -- debounce: at most once per 1.5s
+    if droidBotLog then droidBotLog('info', 'Stepping back: too close to target.') end
+    mq.cmd('/keypress back hold')
+    mq.delay(config.huntBackstepMs or 350)
+    mq.cmd('/keypress back')
+end)
+
 function checkDroidBotDeathHold()
     local dead = safeCall(function() return mq.TLO.Me.Hovering() end, false) == true
         or safeCall(function() return mq.TLO.Me.Dead() end, false) == true
@@ -18805,6 +19518,7 @@ end
 local loopOk, loopError = xpcall(function()
     while state.running do
         if state.scriptUpdater then state.scriptUpdater.pulse(mq, 'DroidBot') end
+        if checkDroidBotDisconnect() then goto continueMainLoop end
         local profilePath = droidBotProfilePath()
         if profilePath and not state.configLoaded and not mq.TLO.Me.Zoning() then
             state.configProfilePath = profilePath
@@ -18817,6 +19531,7 @@ local loopOk, loopError = xpcall(function()
         if state.ratQuestModules and profilePath == state.configProfilePath then syncDroidBotRatQuestModules() end
         -- Cast messages are otherwise read only during attack casts and would queue up.
         pumpHuntCastEvents()
+        checkCrawlTravelExpedition()
         openStuckGrate()
         mq.doevents('DroidDeathNotice')
         mq.doevents('DroidDeathNoticeShort')
@@ -18970,8 +19685,15 @@ local loopOk, loopError = xpcall(function()
             if not pulseBazaarDefense() then
                 if DROID_EPIC_FARM then pulseDroidBotEpicFarm() end
                 if state.mythicsRequested then
+                    if state.crawlPreflightRequested then
+                        state.crawlPreflightRequested = nil
+                        state.crawlPreflight = buildCrawlPreflight()
+                    end
+                    pulseCrawlCheckpoint()
                     pulseRatQuestMythicRepeat()
                     pulseMythicCrawlQueue()
+                    pulseCrawlRecoveryHistory()
+                    archiveCrawlRun(false)
                     pulseMythicSiegeLaunch()
                     pulseMythicSiegeReturn()
                     pulseMythicSiegeQueue()
@@ -19000,8 +19722,10 @@ local loopOk, loopError = xpcall(function()
                 if state.dirty then state.lastDirtyTime = now + 4500 end
             end
 
+            mq.doevents('DroidTooClose')
             mq.delay(50)
         end
+        ::continueMainLoop::
     end
 end, debug.traceback)
 
@@ -19032,7 +19756,7 @@ if not state.profileChanged then
         if state.mq2MeleeSuspended and not isDroidBotFeigning() then resumeMQ2Melee() end
     end)
 end
-cleanupStep('config', function() if state.dirty then saveConfig() end end)
+cleanupStep('config', function() archiveCrawlRun(true); if state.dirty then saveConfig() end end)
 if not loopOk then cleanupStep('alert', function() droidBotNotifyStop('script error') end) end
 droidBotLog('stop', 'DroidBot ended: ' .. droidBotSessionSummary(), true)
 echoStatus('success', 'Stopped.')
